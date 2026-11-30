@@ -6,6 +6,8 @@ from vmas.simulator.core import Agent, Landmark, Sphere, World
 from vmas.simulator.scenario import BaseScenario
 from vmas.simulator.utils import Color
 
+SHOW_VISION_RANGES = True
+
 
 class Scenario(BaseScenario):
     # Setup the world and its agents/landmarks. Called once at env creation.
@@ -76,6 +78,7 @@ class Scenario(BaseScenario):
 
         # Prey / episode state (batched)
         P = self.max_prey
+        self.show_vision_ranges = kwargs.pop("show_vision_ranges", False)
         self.prey_pos = torch.zeros(batch_dim, P, 2, device=device)
         self.prey_vel = torch.zeros(batch_dim, P, 2, device=device)
         self.alive = torch.zeros(batch_dim, P, dtype=torch.bool, device=device)
@@ -228,21 +231,61 @@ class Scenario(BaseScenario):
             "extinct": self.extinct.float(),
         }
 
+    def extra_render(self, env_index: int = 0):
+        if not self.show_vision_ranges:
+            return []
 
+        from vmas.simulator import rendering
+
+        geoms = []
+        angles = torch.linspace(0, 2 * torch.pi, 49)[:-1]
+
+        def add_range_circle(position, radius, color):
+            circle = rendering.PolyLine(
+                [
+                    (radius * torch.cos(angle).item(), radius * torch.sin(angle).item())
+                    for angle in angles
+                ],
+                close=True,
+            )
+            circle.set_color(*color.value, alpha=0.85)
+            circle.set_linewidth(1.5)
+            transform = rendering.Transform()
+            transform.set_translation(*position.detach().cpu().tolist())
+            circle.add_attr(transform)
+            geoms.append(circle)
+
+        for predator in self.world.agents:
+            add_range_circle(
+                predator.state.pos[env_index],
+                self.predator_vision_radius,
+                Color.RED,
+            )
+
+        for prey_index in self.alive[env_index].nonzero(as_tuple=False).flatten().tolist():
+            add_range_circle(
+                self.prey_pos[env_index, prey_index],
+                self.prey_vision_radius,
+                Color.GREEN,
+            )
+
+        return geoms
 # visual demo
 if __name__ == "__main__":
     device = "cpu"
     num_envs = 1
+    scenario = Scenario()
     env = make_env(
-        scenario=Scenario(),
+        scenario=scenario,
         num_envs=num_envs,
         device=device,
         continuous_actions=True,
         max_steps=200,
         seed=0,
+        show_vision_ranges=SHOW_VISION_RANGES,
     )
     obs = env.reset()
-    print("Close the visualization window to stop the simulation.")
+    print("Close the window to stop the simulation.")
     env.render()
     window = env.viewer.window
 
