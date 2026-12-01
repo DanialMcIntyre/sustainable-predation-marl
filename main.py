@@ -6,6 +6,7 @@ from vmas.simulator.core import Agent, Landmark, Sphere, World
 from vmas.simulator.scenario import BaseScenario
 from vmas.simulator.utils import Color
 
+DEFAULT_EPISODE_STEPS = 1000
 SHOW_VISION_RANGES = True
 
 
@@ -280,7 +281,7 @@ if __name__ == "__main__":
         num_envs=num_envs,
         device=device,
         continuous_actions=True,
-        max_steps=200,
+        max_steps=DEFAULT_EPISODE_STEPS,
         seed=0,
         show_vision_ranges=SHOW_VISION_RANGES,
     )

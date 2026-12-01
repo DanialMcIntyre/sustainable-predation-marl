@@ -1,14 +1,21 @@
 """Train independent PPO predators with a greedy catch-only objective."""
 
 import argparse
+import csv
+import json
 import math
+import time
 from collections import deque
+from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import torch
 from torch import nn
 from torch.distributions import Normal
 
-from main import Scenario
+from main import DEFAULT_EPISODE_STEPS, Scenario
 from vmas import make_env
 
 
@@ -60,7 +67,6 @@ class ActorCritic(nn.Module):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--total-steps", type=int, default=1_000_000)
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--update-epochs", type=int, default=4)
@@ -71,18 +77,137 @@ def parse_args():
     parser.add_argument("--clip-coefficient", type=float, default=0.2)
     parser.add_argument("--entropy-coefficient", type=float, default=0.01)
     parser.add_argument("--value-coefficient", type=float, default=0.5)
-    parser.add_argument("--max-steps", type=int, default=200)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS,
+                        help="Maximum environment steps per episode")
+    parser.add_argument("--convergence-window", type=int, default=200,
+                        help="Completed episodes per window when checking convergence")
+    parser.add_argument("--convergence-tolerance", type=float, default=0.02,
+                        help="Maximum normalized change allowed between adjacent windows")
+    parser.add_argument("--convergence-patience", type=int, default=8,
+                        help="Consecutive stable window comparisons required to stop")
+    parser.add_argument("--min-episodes", type=int, default=2000,
+                        help="Do not stop for convergence before this many episodes")
+    parser.add_argument("--max-episodes", type=int, default=None,
+                        help="Optional safety limit; training may stop before convergence")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--checkpoint", default="ippo_greedy_baseline.pt")
     parser.add_argument("--log-interval", type=int, default=10)
     return parser.parse_args()
 
 
+def write_training_artifacts(
+    checkpoint_path,
+    update_history,
+    episode_history,
+    global_step,
+    elapsed,
+    convergence,
+    algorithm="IPPO",
+):
+    checkpoint_path = Path(checkpoint_path)
+    output_stem = checkpoint_path.with_suffix("")
+    metrics_path = output_stem.with_name(f"{output_stem.name}_training_metrics.csv")
+    plot_path = output_stem.with_name(f"{output_stem.name}_training_curves.png")
+    summary_path = output_stem.with_name(f"{output_stem.name}_training_summary.json")
+
+    metric_fields = [
+        "step", "update", "episodes_in_window", "mean_return", "mean_catches",
+        "mean_population_ratio", "extinction_rate", "policy_loss", "value_loss",
+        "entropy", "approx_kl",
+        "convergence_stable_checks", "convergence_max_normalized_change",
+        "shaped_reward_mean", "shaped_reward_std",
+    ]
+    with metrics_path.open("w", newline="", encoding="utf-8") as metrics_file:
+        writer = csv.DictWriter(metrics_file, fieldnames=metric_fields)
+        writer.writeheader()
+        writer.writerows(update_history)
+
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+    plot_metrics = [
+        ("mean_return", "Mean return (last 100 episodes)", "Return"),
+        ("mean_catches", "Mean catches (last 100 episodes)", "Catches"),
+        ("mean_population_ratio", "Mean prey population ratio", "Population ratio"),
+        ("extinction_rate", "Extinction rate (last 100 episodes)", "Rate"),
+        ("policy_loss", "Policy loss per update", "Loss"),
+        ("value_loss", "Value loss per update", "Loss"),
+    ]
+    steps = [row["step"] for row in update_history]
+    for axis, (key, title, ylabel) in zip(axes.flat, plot_metrics):
+        values = [row[key] for row in update_history]
+        valid = [(step, value) for step, value in zip(steps, values) if value is not None]
+        if valid:
+            axis.plot([point[0] for point in valid], [point[1] for point in valid])
+        axis.set_title(title)
+        axis.set_xlabel("Environment steps")
+        axis.set_ylabel(ylabel)
+        axis.grid(True, alpha=0.3)
+    fig.suptitle(f"{algorithm} Greedy-Hunt Training")
+    fig.savefig(plot_path, dpi=160)
+    plt.close(fig)
+
+    def episode_stat(index, statistic):
+        values = [episode[index] for episode in episode_history]
+        if not values:
+            return None
+        if statistic == "mean":
+            return sum(values) / len(values)
+        if statistic == "std":
+            mean_value = sum(values) / len(values)
+            return math.sqrt(sum((value - mean_value) ** 2 for value in values) / len(values))
+        return max(values)
+
+    summary = {
+        "algorithm": algorithm,
+        "environment_steps": global_step,
+        "completed_episodes": len(episode_history),
+        "converged": convergence["converged"],
+        "convergence_stop_reason": convergence["stop_reason"],
+        "convergence_config": convergence["config"],
+        "final_stable_checks": convergence["stable_checks"],
+        "training_seconds": elapsed,
+        "environment_steps_per_second": global_step / elapsed if elapsed > 0 else None,
+        "episode_return_mean": episode_stat(0, "mean"),
+        "episode_return_std": episode_stat(0, "std"),
+        "episode_return_max": episode_stat(0, "max"),
+        "catches_per_episode_mean": episode_stat(1, "mean"),
+        "population_ratio_mean": episode_stat(2, "mean"),
+        "extinction_rate": episode_stat(3, "mean"),
+        "checkpoint": str(checkpoint_path),
+        "metrics_csv": str(metrics_path),
+        "training_plot": str(plot_path),
+    }
+    with summary_path.open("w", encoding="utf-8") as summary_file:
+        json.dump(summary, summary_file, indent=2)
+
+    print("\nTraining summary")
+    print(f"  Environment steps: {global_step:,}")
+    print(f"  Completed episodes: {len(episode_history)}")
+    print(f"  Converged: {summary['converged']} ({summary['convergence_stop_reason']})")
+    print(f"  Training time: {elapsed:.1f} seconds")
+    print(f"  Throughput: {summary['environment_steps_per_second']:.1f} steps/second")
+    if episode_history:
+        print(f"  Mean episode return: {summary['episode_return_mean']:.2f} "
+              f"(std {summary['episode_return_std']:.2f}, max {summary['episode_return_max']:.2f})")
+        print(f"  Mean catches/episode: {summary['catches_per_episode_mean']:.2f}")
+        print(f"  Mean population ratio: {summary['population_ratio_mean']:.3f}")
+        print(f"  Extinction rate: {summary['extinction_rate']:.3f}")
+    else:
+        print("  No completed episodes; episode performance statistics are unavailable.")
+    print(f"  Training curves: {plot_path}")
+    print(f"  Detailed metrics: {metrics_path}")
+    print(f"  Summary JSON: {summary_path}")
+
+
 def main():
     args = parse_args()
-    if min(args.total_steps, args.num_envs, args.rollout_steps,
-           args.update_epochs, args.minibatches, args.max_steps) <= 0:
-        raise ValueError("Step counts, environment count, epochs, and minibatches must be positive")
+    if min(args.num_envs, args.rollout_steps, args.update_epochs, args.minibatches,
+           args.max_steps, args.convergence_window, args.convergence_patience,
+           args.min_episodes) <= 0:
+        raise ValueError("Environment, rollout, episode, epoch, and minibatch counts must be positive")
+    if args.max_episodes is not None and args.max_episodes <= 0:
+        raise ValueError("--max-episodes must be positive when specified")
+    if args.convergence_tolerance <= 0:
+        raise ValueError("--convergence-tolerance must be positive")
 
     torch.manual_seed(args.seed)
     torch.set_num_threads(1)
@@ -115,11 +240,21 @@ def main():
     episode_population_ratio = torch.zeros_like(episode_returns)
     episode_lengths = torch.zeros_like(episode_returns)
     recent_episodes = deque(maxlen=100)
+    episode_history = []
+    update_history = []
     rollout_batch = args.rollout_steps * args.num_envs
-    updates = math.ceil(args.total_steps / rollout_batch)
     global_step = 0
+    training_started = time.perf_counter()
+    update = 0
+    completed_window_count = 0
+    stable_checks = 0
+    convergence_history = []
+    converged = False
 
-    for update in range(1, updates + 1):
+    while not converged and (
+        args.max_episodes is None or len(episode_history) < args.max_episodes
+    ):
+        update += 1
         rollout_observations = [[] for _ in policies]
         rollout_actions = [[] for _ in policies]
         rollout_log_probabilities = [[] for _ in policies]
@@ -156,12 +291,14 @@ def main():
             episode_lengths += 1
             done_indices = dones.nonzero(as_tuple=False).flatten().tolist()
             for index in done_indices:
-                recent_episodes.append((
+                episode_result = (
                     episode_returns[index].item(),
                     episode_catches[index].item(),
                     episode_population_ratio[index].item() / episode_lengths[index].item(),
                     float(infos[0]["extinct"][index].item()),
-                ))
+                )
+                recent_episodes.append(episode_result)
+                episode_history.append(episode_result)
                 reset_observations = env.reset_at(index)
                 for agent_index in range(len(policies)):
                     next_observations[agent_index][index] = reset_observations[agent_index][index]
@@ -173,6 +310,10 @@ def main():
             observations = next_observations
             global_step += args.num_envs
 
+        policy_losses = []
+        value_losses = []
+        entropies = []
+        approximate_kls = []
         for agent_index, (policy, optimizer) in enumerate(zip(policies, optimizers)):
             observations_batch = torch.stack(rollout_observations[agent_index])
             actions_batch = torch.stack(rollout_actions[agent_index])
@@ -217,6 +358,9 @@ def main():
                         flat_observations[minibatch], flat_actions[minibatch]
                     )
                     ratio = (new_log_probabilities - flat_old_log_probabilities[minibatch]).exp()
+                    approximate_kls.append(
+                        ((ratio - 1.0) - (new_log_probabilities - flat_old_log_probabilities[minibatch])).mean().item()
+                    )
                     surrogate = ratio * flat_advantages[minibatch]
                     clipped_surrogate = ratio.clamp(
                         1.0 - args.clip_coefficient,
@@ -226,6 +370,9 @@ def main():
                     value_loss = 0.5 * (
                         new_values - flat_returns[minibatch]
                     ).square().mean()
+                    policy_losses.append(policy_loss.item())
+                    value_losses.append(value_loss.item())
+                    entropies.append(entropy.mean().item())
                     loss = (
                         policy_loss
                         + args.value_coefficient * value_loss
@@ -236,29 +383,139 @@ def main():
                     nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
                     optimizer.step()
 
-        if update % args.log_interval == 0 or update == updates:
+        window_metrics = {
+            "step": global_step,
+            "update": update,
+            "episodes_in_window": len(recent_episodes),
+            "mean_return": None,
+            "mean_catches": None,
+            "mean_population_ratio": None,
+            "extinction_rate": None,
+        }
+        if recent_episodes:
+            window_metrics.update({
+                "mean_return": sum(item[0] for item in recent_episodes) / len(recent_episodes),
+                "mean_catches": sum(item[1] for item in recent_episodes) / len(recent_episodes),
+                "mean_population_ratio": sum(item[2] for item in recent_episodes) / len(recent_episodes),
+                "extinction_rate": sum(item[3] for item in recent_episodes) / len(recent_episodes),
+            })
+        window_metrics.update({
+            "policy_loss": sum(policy_losses) / len(policy_losses),
+            "value_loss": sum(value_losses) / len(value_losses),
+            "entropy": sum(entropies) / len(entropies),
+            "approx_kl": sum(approximate_kls) / len(approximate_kls),
+            "convergence_stable_checks": stable_checks,
+            "convergence_max_normalized_change": None,
+        })
+
+        available_windows = len(episode_history) // args.convergence_window
+        if (
+            available_windows > completed_window_count
+            and available_windows >= 2
+            and len(episode_history) >= args.min_episodes
+            and not converged
+        ):
+            # At most one stability check per PPO update, even if a rollout
+            # completed several episode windows at once.
+            completed_window_count = available_windows
+            window_size = args.convergence_window
+            previous_window = episode_history[
+                (available_windows - 2) * window_size:
+                (available_windows - 1) * window_size
+            ]
+            current_window = episode_history[
+                (available_windows - 1) * window_size:
+                available_windows * window_size
+            ]
+            previous_means = [
+                sum(episode[index] for episode in previous_window) / window_size
+                for index in range(4)
+            ]
+            current_means = [
+                sum(episode[index] for episode in current_window) / window_size
+                for index in range(4)
+            ]
+            normalized_changes = [
+                abs(current - previous) / max(1.0, abs(current), abs(previous))
+                for previous, current in zip(previous_means, current_means)
+            ]
+            max_change = max(normalized_changes)
+            previous_stable_checks = stable_checks
+            stable_checks = stable_checks + 1 if max_change <= args.convergence_tolerance else 0
+            converged = stable_checks >= args.convergence_patience
+            convergence_history.append({
+                "episodes": available_windows * window_size,
+                "return_change": normalized_changes[0],
+                "catches_change": normalized_changes[1],
+                "population_ratio_change": normalized_changes[2],
+                "extinction_rate_change": normalized_changes[3],
+                "max_normalized_change": max_change,
+                "stable_checks": stable_checks,
+                "converged": converged,
+            })
+            window_metrics["convergence_stable_checks"] = stable_checks
+            window_metrics["convergence_max_normalized_change"] = max_change
+            if stable_checks > previous_stable_checks:
+                print(
+                    f"convergence check at episode {available_windows * window_size}: "
+                    f"max change={max_change:.4f}, stable={stable_checks}/"
+                    f"{args.convergence_patience}"
+                )
+
+        update_history.append(window_metrics)
+
+        if update % args.log_interval == 0 or converged:
             if recent_episodes:
                 mean_return = sum(item[0] for item in recent_episodes) / len(recent_episodes)
                 mean_catches = sum(item[1] for item in recent_episodes) / len(recent_episodes)
                 mean_population = sum(item[2] for item in recent_episodes) / len(recent_episodes)
                 extinction_rate = sum(item[3] for item in recent_episodes) / len(recent_episodes)
                 print(
-                    f"step={global_step} update={update}/{updates} "
+                    f"step={global_step} update={update} "
                     f"return={mean_return:.2f} catches={mean_catches:.2f} "
                     f"population_ratio={mean_population:.3f} "
                     f"extinction_rate={extinction_rate:.3f}"
                 )
             else:
-                print(f"step={global_step} update={update}/{updates} collecting episodes")
+                print(f"step={global_step} update={update} collecting episodes")
 
+    stop_reason = "converged" if converged else "max_episodes reached before convergence"
+    convergence = {
+        "converged": converged,
+        "stop_reason": stop_reason,
+        "stable_checks": stable_checks,
+        "history": convergence_history,
+        "config": {
+            "window_episodes": args.convergence_window,
+            "tolerance": args.convergence_tolerance,
+            "patience": args.convergence_patience,
+            "minimum_episodes": args.min_episodes,
+            "maximum_episodes": args.max_episodes,
+        },
+    }
+
+    checkpoint_path = Path(args.checkpoint)
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "algorithm": "IPPO",
         "observation_sizes": [observation.shape[-1] for observation in env.reset()],
         "policies": [policy.state_dict() for policy in policies],
         "training_steps": global_step,
+        "completed_episodes": len(episode_history),
+        "converged": converged,
+        "convergence": convergence,
         "seed": args.seed,
-    }, args.checkpoint)
-    print(f"Saved independent predator policies to {args.checkpoint}")
+    }, checkpoint_path)
+    elapsed = time.perf_counter() - training_started
+    print(f"Saved independent predator policies to {checkpoint_path}")
+    write_training_artifacts(
+        checkpoint_path,
+        update_history,
+        episode_history,
+        global_step,
+        elapsed,
+        convergence,
+    )
 
 
 if __name__ == "__main__":

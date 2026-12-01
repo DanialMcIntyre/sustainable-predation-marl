@@ -1,33 +1,35 @@
-"""Render a trained IPPO predator team in the VMAS environment."""
+"""Render trained IPPO or MAPPO predators in the VMAS environment."""
 
 import argparse
 import time
 
 import torch
 
-from main import SHOW_VISION_RANGES, Scenario
+from main import DEFAULT_EPISODE_STEPS, SHOW_VISION_RANGES, Scenario
 from train_ippo import ActorCritic
 from vmas import make_env
 
 
-def parse_args():
+def parse_args(default_checkpoint="ippo_greedy_baseline.pt"):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", default="ippo_greedy_baseline.pt")
+    parser.add_argument("--checkpoint", default=default_checkpoint)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--max-steps", type=int, default=200)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS,
+                        help="Maximum environment steps per episode")
     parser.add_argument("--frame-delay", type=float, default=0.1)
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
+def main(default_checkpoint="ippo_greedy_baseline.pt"):
+    args = parse_args(default_checkpoint)
     if args.frame_delay < 0:
         raise ValueError("Frame delay cannot be negative")
 
     device = torch.device("cpu")
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=True)
-    if checkpoint.get("algorithm") != "IPPO":
-        raise ValueError(f"{args.checkpoint} is not an IPPO checkpoint")
+    algorithm = checkpoint.get("algorithm")
+    if algorithm not in {"IPPO", "MAPPO"}:
+        raise ValueError(f"{args.checkpoint} is not an IPPO or MAPPO checkpoint")
 
     scenario = Scenario()
     env = make_env(
@@ -61,7 +63,7 @@ def main():
         policy.eval()
         policies.append(policy)
 
-    print(f"Loaded IPPO checkpoint trained for {checkpoint['training_steps']} steps.")
+    print(f"Loaded {algorithm} checkpoint trained for {checkpoint['training_steps']} steps.")
     print(
         "The predators are using deterministic policy actions. "
         "Close the window to stop."
