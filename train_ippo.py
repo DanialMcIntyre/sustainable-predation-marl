@@ -91,6 +91,25 @@ def parse_args():
                         help="Optional safety limit; training may stop before convergence")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--checkpoint", default="ippo_greedy_baseline.pt")
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=10,
+        help="Save a policy checkpoint every N training updates",
+    )
+    parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
+    parser.add_argument("--n-min", type=int, default=0,
+                        help="Prey threshold for sustainability rewards; 0 disables it")
+    parser.add_argument("--lam", type=float, default=0.0,
+                        help="Eq. 1 penalty per step below the prey threshold")
+    parser.add_argument("--alpha", type=float, default=0.3,
+                        help="Eq. 2 catch-reward scale below the prey threshold")
+    parser.add_argument("--p-ext", type=float, default=0.0,
+                        help="Penalty applied when the prey population goes extinct")
+    parser.add_argument("--spawn-interval", type=int, default=100,
+                        help="Steps between scheduled prey spawns; 0 disables spawning")
+    parser.add_argument("--min-prey-to-spawn", type=int, default=1,
+                        help="Minimum living prey required for a scheduled spawn")
     parser.add_argument("--log-interval", type=int, default=10)
     return parser.parse_args()
 
@@ -103,6 +122,7 @@ def write_training_artifacts(
     elapsed,
     convergence,
     algorithm="IPPO",
+    configuration: dict | None = None,
 ):
     checkpoint_path = Path(checkpoint_path)
     output_stem = checkpoint_path.with_suffix("")
@@ -175,6 +195,7 @@ def write_training_artifacts(
         "checkpoint": str(checkpoint_path),
         "metrics_csv": str(metrics_path),
         "training_plot": str(plot_path),
+        "configuration": configuration or {},
     }
     with summary_path.open("w", encoding="utf-8") as summary_file:
         json.dump(summary, summary_file, indent=2)
@@ -198,20 +219,81 @@ def write_training_artifacts(
     print(f"  Summary JSON: {summary_path}")
 
 
+def save_checkpoint(
+    checkpoint_path: Path,
+    policies: list[ActorCritic],
+    observation_sizes: list[int],
+    global_step: int,
+    update: int,
+    completed_episodes: int,
+    seed: int,
+    converged: bool,
+    convergence: dict | None = None,
+    configuration: dict | None = None,
+) -> None:
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint = {
+        "algorithm": "IPPO",
+        "observation_sizes": observation_sizes,
+        "policies": [policy.state_dict() for policy in policies],
+        "training_steps": global_step,
+        "update": update,
+        "completed_episodes": completed_episodes,
+        "converged": converged,
+        "seed": seed,
+    }
+    if configuration is not None:
+        checkpoint["configuration"] = configuration
+    if convergence is not None:
+        checkpoint["convergence"] = convergence
+
+    temporary_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
+    torch.save(checkpoint, temporary_path)
+    temporary_path.replace(checkpoint_path)
+
+
 def main():
     args = parse_args()
     if min(args.num_envs, args.rollout_steps, args.update_epochs, args.minibatches,
            args.max_steps, args.convergence_window, args.convergence_patience,
-           args.min_episodes) <= 0:
-        raise ValueError("Environment, rollout, episode, epoch, and minibatch counts must be positive")
+           args.min_episodes, args.checkpoint_interval) <= 0:
+        raise ValueError(
+            "Environment, rollout, episode, epoch, minibatch, and checkpoint "
+            "interval counts must be positive"
+        )
     if args.max_episodes is not None and args.max_episodes <= 0:
         raise ValueError("--max-episodes must be positive when specified")
     if args.convergence_tolerance <= 0:
         raise ValueError("--convergence-tolerance must be positive")
+    if args.n_min < 0:
+        raise ValueError("--n-min must be non-negative")
+    if args.lam < 0 or args.p_ext < 0:
+        raise ValueError("--lam and --p-ext must be non-negative")
+    if args.reward_mode == "eq2" and not 0 < args.alpha < 1:
+        raise ValueError("--alpha must be between 0 and 1")
+    if args.spawn_interval < 0:
+        raise ValueError("--spawn-interval must be non-negative")
+    if args.min_prey_to_spawn <= 0:
+        raise ValueError("--min-prey-to-spawn must be positive")
 
     torch.manual_seed(args.seed)
     torch.set_num_threads(1)
     device = torch.device("cpu")
+    reward_config = {
+        "reward_mode": args.reward_mode,
+        "n_min": args.n_min,
+        "lam": args.lam,
+        "alpha": args.alpha,
+        "p_ext": args.p_ext,
+    }
+    environment_config = {
+        "spawn_interval": args.spawn_interval,
+        "min_prey_to_spawn": args.min_prey_to_spawn,
+    }
+    run_configuration = {
+        "reward": reward_config,
+        "environment": environment_config,
+    }
     env = make_env(
         scenario=Scenario(),
         num_envs=args.num_envs,
@@ -219,14 +301,12 @@ def main():
         continuous_actions=True,
         max_steps=args.max_steps,
         seed=args.seed,
-        # The baseline rewards catches only; it has no sustainability shaping.
-        reward_mode="eq1",
-        lam=0.0,
-        p_ext=0.0,
-        n_min=0,
+        **reward_config,
+        **environment_config,
     )
 
     observations = env.reset()
+    observation_sizes = [observation.shape[-1] for observation in observations]
     policies = [
         ActorCritic(observation.shape[-1]).to(device)
         for observation in observations
@@ -479,6 +559,21 @@ def main():
             else:
                 print(f"step={global_step} update={update} collecting episodes")
 
+        if update % args.checkpoint_interval == 0:
+            checkpoint_path = Path(args.checkpoint)
+            save_checkpoint(
+                checkpoint_path,
+                policies,
+                observation_sizes,
+                global_step,
+                update,
+                len(episode_history),
+                args.seed,
+                converged,
+                configuration=run_configuration,
+            )
+            print(f"Periodic IPPO checkpoint saved to {checkpoint_path} at update {update}")
+
     stop_reason = "converged" if converged else "max_episodes reached before convergence"
     convergence = {
         "converged": converged,
@@ -495,17 +590,18 @@ def main():
     }
 
     checkpoint_path = Path(args.checkpoint)
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
-        "algorithm": "IPPO",
-        "observation_sizes": [observation.shape[-1] for observation in env.reset()],
-        "policies": [policy.state_dict() for policy in policies],
-        "training_steps": global_step,
-        "completed_episodes": len(episode_history),
-        "converged": converged,
-        "convergence": convergence,
-        "seed": args.seed,
-    }, checkpoint_path)
+    save_checkpoint(
+        checkpoint_path,
+        policies,
+        observation_sizes,
+        global_step,
+        update,
+        len(episode_history),
+        args.seed,
+        converged,
+        convergence,
+        run_configuration,
+    )
     elapsed = time.perf_counter() - training_started
     print(f"Saved independent predator policies to {checkpoint_path}")
     write_training_artifacts(
@@ -515,6 +611,7 @@ def main():
         global_step,
         elapsed,
         convergence,
+        configuration=run_configuration,
     )
 
 

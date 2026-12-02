@@ -31,6 +31,18 @@ def main(default_checkpoint="ippo_greedy_baseline.pt"):
     if algorithm not in {"IPPO", "MAPPO"}:
         raise ValueError(f"{args.checkpoint} is not an IPPO or MAPPO checkpoint")
 
+    configuration = checkpoint.get("configuration", {})
+    reward_config = configuration.get("reward", {
+        "reward_mode": "eq1",
+        "lam": 0.0,
+        "alpha": 0.3,
+        "p_ext": 0.0,
+        "n_min": 0,
+    })
+    environment_config = configuration.get("environment", {
+        "spawn_interval": 0,
+        "min_prey_to_spawn": 1,
+    })
     scenario = Scenario()
     env = make_env(
         scenario=scenario,
@@ -39,10 +51,8 @@ def main(default_checkpoint="ippo_greedy_baseline.pt"):
         continuous_actions=True,
         max_steps=args.max_steps,
         seed=args.seed,
-        reward_mode="eq1",
-        lam=0.0,
-        p_ext=0.0,
-        n_min=0,
+        **reward_config,
+        **environment_config,
         show_vision_ranges=SHOW_VISION_RANGES,
     )
     observations = env.reset()

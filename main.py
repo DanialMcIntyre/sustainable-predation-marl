@@ -24,6 +24,8 @@ class Scenario(BaseScenario):
         # Prey
         self.max_prey = kwargs.pop("max_prey", 5)        # prey capacity
         self.init_prey = kwargs.pop("init_prey", 5)      # starting population
+        self.spawn_interval = kwargs.pop("spawn_interval", 100)
+        self.min_prey_to_spawn = kwargs.pop("min_prey_to_spawn", 1)
         self.prey_speed = kwargs.pop("prey_speed", 1.3)  # prey faster than predators
         self.prey_radius = kwargs.pop("prey_radius", 0.04)
         self.prey_vision_radius = kwargs.pop("prey_vision_radius", 0.5)
@@ -38,6 +40,19 @@ class Scenario(BaseScenario):
         self.lam = kwargs.pop("lam", 0.05)               # eq1 per-step penalty
         self.alpha = kwargs.pop("alpha", 0.3)            # eq2 catch-reward scale
         self.p_ext = kwargs.pop("p_ext", 20.0)           # extinction penalty
+
+        if self.spawn_interval < 0:
+            raise ValueError("spawn_interval must be non-negative")
+        if not 1 <= self.min_prey_to_spawn <= self.max_prey:
+            raise ValueError("min_prey_to_spawn must be between 1 and max_prey")
+        if not 0 <= self.n_min <= self.max_prey:
+            raise ValueError("n_min must be between 0 and max_prey")
+        if self.lam < 0 or self.p_ext < 0:
+            raise ValueError("Reward penalties must be non-negative")
+        if self.reward_mode not in {"eq1", "eq2"}:
+            raise ValueError(f"Unknown reward_mode {self.reward_mode}")
+        if self.reward_mode == "eq2" and not 0 < self.alpha < 1:
+            raise ValueError("alpha must be between 0 and 1 when using eq2")
 
         self.batch_dim = batch_dim
         self.device = device
@@ -119,10 +134,35 @@ class Scenario(BaseScenario):
 
     # pre-step logic
     def pre_step(self):
-        """Move scripted prey before physics."""
+        """Move prey and periodically repopulate empty slots before physics."""
         self.t += 1
         self._move_prey()
+        self._repopulate_prey()
         self._sync_landmarks()
+
+    def _repopulate_prey(self):
+        """Spawn one prey per eligible environment on each configured interval."""
+        if self.spawn_interval == 0:
+            return
+
+        scheduled = self.t.remainder(self.spawn_interval) == 0
+        n_alive = self.alive.sum(dim=1)
+        should_spawn = (
+            scheduled
+            & (n_alive >= self.min_prey_to_spawn)
+            & (n_alive < self.max_prey)
+        )
+        env_indices = should_spawn.nonzero(as_tuple=False).flatten()
+        if env_indices.numel() == 0:
+            return
+
+        dead_slots = (~self.alive[env_indices]).to(torch.int64).argmax(dim=1)
+        positions = (
+            torch.rand(env_indices.numel(), 2, device=self.device) * 2 - 1
+        ) * (self.arena - 0.1)
+        self.prey_pos[env_indices, dead_slots] = positions
+        self.prey_vel[env_indices, dead_slots] = 0.0
+        self.alive[env_indices, dead_slots] = True
 
     def post_step(self):
         """Detect captures, remove prey, compute the shared team reward."""
@@ -283,9 +323,20 @@ if __name__ == "__main__":
         continuous_actions=True,
         max_steps=DEFAULT_EPISODE_STEPS,
         seed=0,
+        spawn_interval=30,
+        min_prey_to_spawn=1,
         show_vision_ranges=SHOW_VISION_RANGES,
     )
     obs = env.reset()
+    env.scenario.alive[0, -1] = False
+    env.scenario._sync_landmarks()
+    previous_alive = int(env.scenario.alive[0].sum().item())
+    print(
+        "Spawning demo: starts with {}/{} prey; a prey can respawn at step {}.".format(
+            previous_alive, env.scenario.max_prey, env.scenario.spawn_interval
+        )
+    )
+    print("The demo uses a 30-step spawn interval for visibility; training defaults to 100.")
     print("Close the window to stop the simulation.")
     env.render()
     window = env.viewer.window
@@ -298,6 +349,7 @@ if __name__ == "__main__":
 
     window.on_close = request_window_close
 
+    time.sleep(2.0)
     step = 0
     total_r = torch.zeros(num_envs)
     target_actions = [torch.zeros(num_envs, 2) for _ in range(env.n_agents)]
@@ -320,9 +372,18 @@ if __name__ == "__main__":
                 break
             time.sleep(0.1)
 
+            alive = int(infos[0]["n_alive"][0].item())
+            if alive > previous_alive:
+                print(f"step {step + 1}: prey respawned ({previous_alive} -> {alive} alive)")
+            elif alive < previous_alive:
+                caught = int(infos[0]["step_catches"][0].item())
+                print(f"step {step + 1}: {caught} prey caught ({previous_alive} -> {alive} alive)")
+            previous_alive = alive
+
             if dones.any():
                 env.reset_at(0)
                 total_r.zero_()
+                previous_alive = int(env.scenario.alive[0].sum().item())
             if step % 50 == 0:
                 print(f"step {step:3d} | alive {infos[0]['n_alive'].tolist()} | "
                       f"total reward {total_r.mean():.2f}")

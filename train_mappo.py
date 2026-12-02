@@ -88,6 +88,19 @@ def parse_args():
     parser.add_argument("--checkpoint", default="mappo_greedy_baseline.pt")
     parser.add_argument("--log-interval", type=int, default=10)
     parser.add_argument("--checkpoint-interval", type=int, default=50, help="Save a MAPPO checkpoint every N updates")
+    parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
+    parser.add_argument("--n-min", type=int, default=0,
+                        help="Prey threshold for sustainability rewards; 0 disables it")
+    parser.add_argument("--lam", type=float, default=0.0,
+                        help="Eq. 1 penalty per step below the prey threshold")
+    parser.add_argument("--alpha", type=float, default=0.3,
+                        help="Eq. 2 catch-reward scale below the prey threshold")
+    parser.add_argument("--p-ext", type=float, default=0.0,
+                        help="Penalty applied when the prey population goes extinct")
+    parser.add_argument("--spawn-interval", type=int, default=100,
+                        help="Steps between scheduled prey spawns; 0 disables spawning")
+    parser.add_argument("--min-prey-to-spawn", type=int, default=1,
+                        help="Minimum living prey required for a scheduled spawn")
     return parser.parse_args()
 
 
@@ -102,8 +115,12 @@ def main():
         args.convergence_window,
         args.convergence_patience,
         args.min_episodes,
+        args.checkpoint_interval,
     ) <= 0:
-        raise ValueError("Environment, rollout, episode, epoch, and minibatch counts must be positive")
+        raise ValueError(
+            "Environment, rollout, episode, epoch, minibatch, and checkpoint "
+            "interval counts must be positive"
+        )
     if args.max_episodes is not None and args.max_episodes <= 0:
         raise ValueError("--max-episodes must be positive when specified")
     if args.convergence_tolerance <= 0:
@@ -112,10 +129,36 @@ def main():
         raise ValueError("--target-catches must be non-negative")
     if not 0 <= args.max_extinction_rate <= 1:
         raise ValueError("--max-extinction-rate must be between 0 and 1")
+    if args.n_min < 0:
+        raise ValueError("--n-min must be non-negative")
+    if args.lam < 0 or args.p_ext < 0:
+        raise ValueError("--lam and --p-ext must be non-negative")
+    if args.reward_mode == "eq2" and not 0 < args.alpha < 1:
+        raise ValueError("--alpha must be between 0 and 1")
+    if args.spawn_interval < 0:
+        raise ValueError("--spawn-interval must be non-negative")
+    if args.min_prey_to_spawn <= 0:
+        raise ValueError("--min-prey-to-spawn must be positive")
 
     torch.manual_seed(args.seed)
     torch.set_num_threads(1)
     device = torch.device("cpu")
+    reward_config = {
+        "reward_mode": args.reward_mode,
+        "n_min": args.n_min,
+        "lam": args.lam,
+        "alpha": args.alpha,
+        "p_ext": args.p_ext,
+    }
+    environment_config = {
+        "spawn_interval": args.spawn_interval,
+        "min_prey_to_spawn": args.min_prey_to_spawn,
+    }
+    run_configuration = {
+        "reward": reward_config,
+        "environment": environment_config,
+        "distance_shaping_coefficient": args.distance_shaping_coefficient,
+    }
     env = make_env(
         scenario=Scenario(),
         num_envs=args.num_envs,
@@ -123,13 +166,12 @@ def main():
         continuous_actions=True,
         max_steps=args.max_steps,
         seed=args.seed,
-        reward_mode="eq1",
-        lam=0.0,
-        p_ext=0.0,
-        n_min=0,
+        **reward_config,
+        **environment_config,
     )
 
     observations = env.reset()
+    observation_sizes = [observation.shape[-1] for observation in observations]
     actors = [ActorCritic(observation.shape[-1]).to(device) for observation in observations]
     actor_optimizers = [
         torch.optim.Adam(actor.parameters(), lr=args.learning_rate, eps=1e-5)
@@ -388,7 +430,7 @@ def main():
             checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
             torch.save({
                 "algorithm": "MAPPO",
-                "observation_sizes": [observation.shape[-1] for observation in env.reset()],
+                "observation_sizes": observation_sizes,
                 "policies": [actor.state_dict() for actor in actors],
                 "central_critic": critic.state_dict(),
                 "central_state_size": central_state.shape[-1],
@@ -402,6 +444,7 @@ def main():
                     "history": convergence_history,
                 },
                 "distance_shaping_coefficient": args.distance_shaping_coefficient,
+                "configuration": run_configuration,
                 "seed": args.seed,
             }, checkpoint_path)
             print(f"Periodic MAPPO checkpoint saved to {checkpoint_path} at update {update}")
@@ -443,7 +486,7 @@ def main():
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "algorithm": "MAPPO",
-        "observation_sizes": [observation.shape[-1] for observation in env.reset()],
+        "observation_sizes": observation_sizes,
         "policies": [actor.state_dict() for actor in actors],
         "central_critic": critic.state_dict(),
         "central_state_size": central_state.shape[-1],
@@ -452,6 +495,7 @@ def main():
         "converged": converged,
         "convergence": convergence,
         "distance_shaping_coefficient": args.distance_shaping_coefficient,
+        "configuration": run_configuration,
         "seed": args.seed,
     }, checkpoint_path)
     elapsed = time.perf_counter() - training_started
@@ -464,6 +508,7 @@ def main():
         elapsed,
         convergence,
         algorithm="MAPPO",
+        configuration=run_configuration,
     )
 
 
