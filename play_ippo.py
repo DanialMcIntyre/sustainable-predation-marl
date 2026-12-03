@@ -40,8 +40,8 @@ def main(default_checkpoint="ippo_greedy_baseline.pt"):
         "n_min": 0,
     })
     environment_config = configuration.get("environment", {
-        "spawn_interval": 0,
-        "min_prey_to_spawn": 1,
+        "spawn_interval": 50,
+        "spawn_radius": 0.15,
     })
     scenario = Scenario()
     env = make_env(

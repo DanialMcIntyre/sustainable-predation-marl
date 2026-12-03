@@ -22,10 +22,11 @@ class Scenario(BaseScenario):
         self.predator_vision_radius = kwargs.pop("vision_radius", 0.6) #
 
         # Prey
-        self.max_prey = kwargs.pop("max_prey", 5)        # prey capacity
+        self.max_prey = kwargs.pop("max_prey", 10)       # prey capacity
         self.init_prey = kwargs.pop("init_prey", 5)      # starting population
-        self.spawn_interval = kwargs.pop("spawn_interval", 100)
-        self.min_prey_to_spawn = kwargs.pop("min_prey_to_spawn", 1)
+        self.spawn_interval = kwargs.pop("spawn_interval", 50)  # 5 seconds at dt=0.1
+        self.spawn_radius = kwargs.pop("spawn_radius", 0.15)
+        kwargs.pop("min_prey_to_spawn", None)  # Accept older checkpoint configs; no minimum is applied.
         self.prey_speed = kwargs.pop("prey_speed", 1.3)  # prey faster than predators
         self.prey_radius = kwargs.pop("prey_radius", 0.04)
         self.prey_vision_radius = kwargs.pop("prey_vision_radius", 0.5)
@@ -41,10 +42,12 @@ class Scenario(BaseScenario):
         self.alpha = kwargs.pop("alpha", 0.3)            # eq2 catch-reward scale
         self.p_ext = kwargs.pop("p_ext", 20.0)           # extinction penalty
 
+        if self.max_prey <= 0 or not 0 <= self.init_prey <= self.max_prey:
+            raise ValueError("init_prey must be between 0 and max_prey, and max_prey must be positive")
         if self.spawn_interval < 0:
             raise ValueError("spawn_interval must be non-negative")
-        if not 1 <= self.min_prey_to_spawn <= self.max_prey:
-            raise ValueError("min_prey_to_spawn must be between 1 and max_prey")
+        if self.spawn_radius < 0:
+            raise ValueError("spawn_radius must be non-negative")
         if not 0 <= self.n_min <= self.max_prey:
             raise ValueError("n_min must be between 0 and max_prey")
         if self.lam < 0 or self.p_ext < 0:
@@ -141,7 +144,7 @@ class Scenario(BaseScenario):
         self._sync_landmarks()
 
     def _repopulate_prey(self):
-        """Spawn one prey per eligible environment on each configured interval."""
+        """Spawn one prey near a random living parent when an interval elapses."""
         if self.spawn_interval == 0:
             return
 
@@ -149,17 +152,22 @@ class Scenario(BaseScenario):
         n_alive = self.alive.sum(dim=1)
         should_spawn = (
             scheduled
-            & (n_alive >= self.min_prey_to_spawn)
+            & (n_alive > 0)
             & (n_alive < self.max_prey)
         )
         env_indices = should_spawn.nonzero(as_tuple=False).flatten()
         if env_indices.numel() == 0:
             return
 
-        dead_slots = (~self.alive[env_indices]).to(torch.int64).argmax(dim=1)
-        positions = (
-            torch.rand(env_indices.numel(), 2, device=self.device) * 2 - 1
-        ) * (self.arena - 0.1)
+        alive_for_envs = self.alive[env_indices]
+        parent_indices = torch.multinomial(alive_for_envs.float(), num_samples=1).squeeze(1)
+        dead_slots = (~alive_for_envs).to(torch.int64).argmax(dim=1)
+        parent_positions = self.prey_pos[env_indices, parent_indices]
+        offsets = (torch.rand_like(parent_positions) * 2 - 1) * self.spawn_radius
+        positions = (parent_positions + offsets).clamp(
+            -self.arena + self.prey_radius,
+            self.arena - self.prey_radius,
+        )
         self.prey_pos[env_indices, dead_slots] = positions
         self.prey_vel[env_indices, dead_slots] = 0.0
         self.alive[env_indices, dead_slots] = True
@@ -323,8 +331,8 @@ if __name__ == "__main__":
         continuous_actions=True,
         max_steps=DEFAULT_EPISODE_STEPS,
         seed=0,
-        spawn_interval=30,
-        min_prey_to_spawn=1,
+        spawn_interval=50,
+        spawn_radius=0.15,
         show_vision_ranges=SHOW_VISION_RANGES,
     )
     obs = env.reset()
@@ -336,7 +344,7 @@ if __name__ == "__main__":
             previous_alive, env.scenario.max_prey, env.scenario.spawn_interval
         )
     )
-    print("The demo uses a 30-step spawn interval for visibility; training defaults to 100.")
+    print("Prey respawn every 5 simulated seconds when at least one prey remains.")
     print("Close the window to stop the simulation.")
     env.render()
     window = env.viewer.window

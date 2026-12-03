@@ -97,10 +97,10 @@ def parse_args():
                         help="Eq. 2 catch-reward scale below the prey threshold")
     parser.add_argument("--p-ext", type=float, default=0.0,
                         help="Penalty applied when the prey population goes extinct")
-    parser.add_argument("--spawn-interval", type=int, default=100,
-                        help="Steps between scheduled prey spawns; 0 disables spawning")
-    parser.add_argument("--min-prey-to-spawn", type=int, default=1,
-                        help="Minimum living prey required for a scheduled spawn")
+    parser.add_argument("--spawn-interval", type=int, default=50,
+                        help="Steps between spawns (50 steps = 5 seconds at dt=0.1); 0 disables spawning")
+    parser.add_argument("--spawn-radius", type=float, default=0.15,
+                        help="Maximum per-axis offset from the randomly selected parent prey")
     return parser.parse_args()
 
 
@@ -137,8 +137,8 @@ def main():
         raise ValueError("--alpha must be between 0 and 1")
     if args.spawn_interval < 0:
         raise ValueError("--spawn-interval must be non-negative")
-    if args.min_prey_to_spawn <= 0:
-        raise ValueError("--min-prey-to-spawn must be positive")
+    if args.spawn_radius < 0:
+        raise ValueError("--spawn-radius must be non-negative")
 
     torch.manual_seed(args.seed)
     torch.set_num_threads(1)
@@ -152,7 +152,7 @@ def main():
     }
     environment_config = {
         "spawn_interval": args.spawn_interval,
-        "min_prey_to_spawn": args.min_prey_to_spawn,
+        "spawn_radius": args.spawn_radius,
     }
     run_configuration = {
         "reward": reward_config,
