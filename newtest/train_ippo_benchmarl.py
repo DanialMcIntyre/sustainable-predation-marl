@@ -22,6 +22,7 @@ from benchmarl.experiment import Experiment, ExperimentConfig
 from benchmarl.models.mlp import MlpConfig
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
+from benchmarl_stats import EpisodeStatsCallback
 
 
 class PredatorPreyTask(TaskClass):
@@ -133,6 +134,8 @@ def parse_args():
     parser.add_argument("--save-folder", default="ippo_predator_prey")
     parser.add_argument("--checkpoint-interval", type=int, default=10_000,
                         help="Checkpoint interval in collected frames; 0 disables periodic checkpoints")
+    parser.add_argument("--stats-interval", type=int, default=100,
+                        help="Print cumulative episode statistics every N updates")
 
     parser.add_argument("--n-predators", type=int, default=3)
     parser.add_argument("--max-prey", type=int, default=10)
@@ -180,7 +183,7 @@ def main():
 
     if args.num_envs < 1 or args.rollout_steps < 1 or args.max_steps < 1:
         raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
-    if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1:
+    if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1 or args.stats_interval < 1:
         raise ValueError("minibatches, update-epochs, and max-iters must be positive")
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available.")
@@ -252,6 +255,7 @@ def main():
     save_folder.mkdir(parents=True, exist_ok=True)
     experiment_config.save_folder = str(save_folder)
 
+    stats_callback = EpisodeStatsCallback("IPPO", interval=args.stats_interval)
     experiment = Experiment(
         task=task,
         algorithm_config=algorithm_config,
@@ -259,6 +263,7 @@ def main():
         critic_model_config=critic_model_config,
         seed=args.seed,
         config=experiment_config,
+        callbacks=[stats_callback],
     )
 
     print("Starting BenchMARL IPPO on custom predator-prey VMAS scenario")

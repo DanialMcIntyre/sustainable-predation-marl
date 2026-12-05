@@ -1,0 +1,396 @@
+"""Train MAPPO with differentiable inter-agent communication (DIAL-style messages)."""
+
+import argparse
+import random
+import sys
+from dataclasses import MISSING, dataclass
+from pathlib import Path
+from typing import Sequence, Type
+
+import numpy as np
+import torch
+from torch import nn
+from torchrl.data import Composite
+from torchrl.envs import VmasEnv
+
+from benchmarl.algorithms import MappoConfig
+from benchmarl.environments import TaskClass
+from benchmarl.experiment import Experiment, ExperimentConfig
+from benchmarl.models.common import Model, ModelConfig
+from benchmarl.models.mlp import MlpConfig
+from tensordict import TensorDictBase
+
+from main import DEFAULT_EPISODE_STEPS, Scenario
+from train_mappo_benchmarl import align_frame_interval
+from benchmarl_stats import EpisodeStatsCallback
+
+
+def _mlp(input_size: int, output_size: int, hidden_size: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(input_size, hidden_size),
+        nn.Tanh(),
+        nn.Linear(hidden_size, hidden_size),
+        nn.Tanh(),
+        nn.Linear(hidden_size, output_size),
+    )
+
+
+class DIALPolicyModel(Model):
+    """Local actor with differentiable messages pooled from other agents."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        message_size: int,
+        **kwargs,
+    ):
+        input_spec = kwargs.pop("input_spec")
+        output_spec = kwargs.pop("output_spec")
+        agent_group = kwargs.pop("agent_group")
+        input_has_agent_dim = kwargs.pop("input_has_agent_dim")
+        n_agents = kwargs.pop("n_agents")
+        centralised = kwargs.pop("centralised")
+        share_params = kwargs.pop("share_params")
+        device = kwargs.pop("device")
+        action_spec = kwargs.pop("action_spec")
+        model_index = kwargs.pop("model_index")
+        is_critic = kwargs.pop("is_critic")
+        if kwargs:
+            raise TypeError(f"Unexpected DIAL model arguments: {sorted(kwargs)}")
+        if not input_has_agent_dim or centralised:
+            raise ValueError("DIAL actors require decentralized inputs with an agent dimension.")
+        if len(input_spec.keys(True, True)) != 1:
+            raise ValueError("DIAL actor expects one observation tensor per agent group.")
+
+        super().__init__(
+            input_spec=input_spec,
+            output_spec=output_spec,
+            agent_group=agent_group,
+            input_has_agent_dim=input_has_agent_dim,
+            n_agents=n_agents,
+            centralised=centralised,
+            share_params=share_params,
+            device=device,
+            action_spec=action_spec,
+            model_index=model_index,
+            is_critic=is_critic,
+        )
+        if hidden_size <= 0 or message_size <= 0:
+            raise ValueError("DIAL hidden and message sizes must be positive.")
+
+        self.hidden_size = hidden_size
+        self.message_size = message_size
+        self.observation_size = sum(
+            int(torch.tensor(spec.shape[1:]).prod().item())
+            for spec in input_spec.values(True, True)
+        )
+        self.output_size = int(output_spec[self.out_key].shape[-1])
+
+        if share_params:
+            self.message_encoder = _mlp(self.observation_size, message_size, hidden_size)
+            self.policy_heads = _mlp(
+                self.observation_size + message_size, self.output_size, hidden_size
+            )
+        else:
+            self.message_encoders = nn.ModuleList(
+                [_mlp(self.observation_size, message_size, hidden_size) for _ in range(n_agents)]
+            )
+            self.policy_heads = nn.ModuleList(
+                [
+                    _mlp(self.observation_size + message_size, self.output_size, hidden_size)
+                    for _ in range(n_agents)
+                ]
+            )
+        self.to(device)
+
+    def _forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        observations = torch.cat(
+            [
+                tensordict.get(key).flatten(start_dim=-1)
+                for key in self.in_keys
+            ],
+            dim=-1,
+        )
+        if observations.shape[-2] != self.n_agents:
+            raise ValueError(
+                f"Expected {self.n_agents} agent observations, got {observations.shape[-2]}"
+            )
+
+        if self.share_params:
+            messages = torch.tanh(self.message_encoder(observations))
+        else:
+            messages = torch.stack(
+                [self.message_encoders[index](observations[..., index, :])
+                 for index in range(self.n_agents)],
+                dim=-2,
+            ).tanh()
+
+        # Each receiver gets the mean message from every other predator.
+        if self.n_agents > 1:
+            received = (messages.sum(dim=-2, keepdim=True) - messages) / (self.n_agents - 1)
+        else:
+            received = torch.zeros_like(messages)
+
+        receiver_input = torch.cat([observations, received], dim=-1)
+        if self.share_params:
+            logits = self.policy_heads(receiver_input)
+        else:
+            logits = torch.stack(
+                [self.policy_heads[index](receiver_input[..., index, :])
+                 for index in range(self.n_agents)],
+                dim=-2,
+            )
+        tensordict.set(self.out_key, logits)
+        return tensordict
+
+
+@dataclass
+class DIALModelConfig(ModelConfig):
+    hidden_size: int = 128
+    message_size: int = 16
+
+    @staticmethod
+    def associated_class() -> Type[Model]:
+        return DIALPolicyModel
+
+
+class PredatorPreyTask(TaskClass):
+    """BenchMARL task adapter for the custom predator-prey VMAS scenario."""
+
+    def __init__(self, config):
+        super().__init__(name="predator_prey_dial", config=config)
+
+    def get_env_fun(self, num_envs, continuous_actions, seed, device):
+        if not continuous_actions:
+            raise ValueError("PredatorPreyTask only supports continuous actions.")
+        cfg = dict(self.config)
+        max_steps = int(cfg.pop("max_steps"))
+        n_predators = int(cfg.pop("n_predators", 3))
+        scenario_kwargs = {
+            "n_predators": n_predators,
+            "max_prey": int(cfg.pop("max_prey", 10)),
+            "init_prey": int(cfg.pop("init_prey", 5)),
+            "predator_speed": float(cfg.pop("predator_speed", 1.0)),
+            "predator_radius": float(cfg.pop("predator_radius", 0.06)),
+            "vision_radius": float(cfg.pop("vision_radius", 0.6)),
+            "prey_speed": float(cfg.pop("prey_speed", 1.3)),
+            "prey_radius": float(cfg.pop("prey_radius", 0.04)),
+            "prey_vision_radius": float(cfg.pop("prey_vision_radius", 0.5)),
+            "arena": float(cfg.pop("arena", 1.5)),
+            "reward_mode": cfg.pop("reward_mode", "eq1"),
+            "n_min": int(cfg.pop("n_min", 2)),
+            "lam": float(cfg.pop("lam", 0.05)),
+            "alpha": float(cfg.pop("alpha", 0.3)),
+            "p_ext": float(cfg.pop("p_ext", 20.0)),
+            "spawn_interval": int(cfg.pop("spawn_interval", 50)),
+            "spawn_radius": float(cfg.pop("spawn_radius", 0.15)),
+            "show_vision_ranges": False,
+        }
+
+        def make_env():
+            return VmasEnv(
+                scenario=Scenario(),
+                num_envs=num_envs,
+                continuous_actions=True,
+                max_steps=max_steps,
+                seed=seed,
+                device=device,
+                group_map={"predators": [f"predator_{i}" for i in range(n_predators)]},
+                **scenario_kwargs,
+            )
+
+        return make_env
+
+    def supports_continuous_actions(self):
+        return True
+
+    def supports_discrete_actions(self):
+        return False
+
+    def max_steps(self, env):
+        return int(self.config["max_steps"])
+
+    def has_render(self, env):
+        return False
+
+    def group_map(self, env):
+        return {"predators": list(env.agent_names)}
+
+    def observation_spec(self, env):
+        spec = env.full_observation_spec_unbatched.clone()
+        for group in self.group_map(env):
+            if "info" in spec[group]:
+                del spec[(group, "info")]
+        return spec
+
+    def info_spec(self, env):
+        spec = env.full_observation_spec_unbatched.clone()
+        for group in self.group_map(env):
+            del spec[(group, "observation")]
+        return spec if any("info" in spec[group] for group in self.group_map(env)) else None
+
+    def state_spec(self, env):
+        return None
+
+    def action_spec(self, env):
+        return env.full_action_spec_unbatched
+
+    def action_mask_spec(self, env):
+        return None
+
+    @staticmethod
+    def env_name():
+        return "vmas"
+
+
+# Keep checkpoint-pickled classes importable when this file was launched as a script.
+for _checkpoint_class in (DIALPolicyModel, DIALModelConfig, PredatorPreyTask):
+    _checkpoint_class.__module__ = "train_mappo_dial"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--num-envs", type=int, default=32)
+    parser.add_argument("--rollout-steps", type=int, default=128)
+    parser.add_argument("--update-epochs", type=int, default=4)
+    parser.add_argument("--minibatches", type=int, default=8)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
+    parser.add_argument("--max-iters", type=int, default=10000)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--save-folder", default="mappo_dial_predator_prey")
+    parser.add_argument("--checkpoint-interval", type=int, default=10_000)
+    parser.add_argument("--stats-interval", type=int, default=100,
+                        help="Print cumulative episode statistics every N updates")
+    parser.add_argument("--message-size", type=int, default=16)
+    parser.add_argument("--hidden-size", type=int, default=128)
+
+    parser.add_argument("--n-predators", type=int, default=3)
+    parser.add_argument("--max-prey", type=int, default=10)
+    parser.add_argument("--init-prey", type=int, default=5)
+    parser.add_argument("--predator-speed", type=float, default=1.0)
+    parser.add_argument("--predator-radius", type=float, default=0.06)
+    parser.add_argument("--vision-radius", type=float, default=0.6)
+    parser.add_argument("--prey-speed", type=float, default=1.3)
+    parser.add_argument("--prey-radius", type=float, default=0.04)
+    parser.add_argument("--prey-vision-radius", type=float, default=0.5)
+    parser.add_argument("--arena", type=float, default=1.5)
+
+    parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
+    parser.add_argument("--n-min", type=int, default=2)
+    parser.add_argument("--lam", type=float, default=0.05)
+    parser.add_argument("--alpha", type=float, default=0.3)
+    parser.add_argument("--p-ext", type=float, default=20.0)
+    parser.add_argument("--spawn-interval", type=int, default=50)
+    parser.add_argument("--spawn-radius", type=float, default=0.15)
+    parser.add_argument("--share-policy-params", action="store_true")
+    parser.add_argument("--share-critic-params", action="store_true")
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if min(args.num_envs, args.rollout_steps, args.max_steps, args.max_iters,
+           args.update_epochs, args.minibatches, args.message_size, args.hidden_size,
+           args.stats_interval) <= 0:
+        raise ValueError("Environment, PPO, and DIAL dimensions/counts must be positive")
+    if not 0 <= args.n_min <= args.max_prey:
+        raise ValueError("n-min must be between zero and max-prey")
+    if args.lam < 0 or args.p_ext < 0:
+        raise ValueError("lam and p-ext must be non-negative")
+    if args.reward_mode == "eq2" and not 0 < args.alpha < 1:
+        raise ValueError("alpha must be between 0 and 1 for eq2")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is not available")
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    task = PredatorPreyTask({
+        "max_steps": args.max_steps,
+        "n_predators": args.n_predators,
+        "max_prey": args.max_prey,
+        "init_prey": args.init_prey,
+        "predator_speed": args.predator_speed,
+        "predator_radius": args.predator_radius,
+        "vision_radius": args.vision_radius,
+        "prey_speed": args.prey_speed,
+        "prey_radius": args.prey_radius,
+        "prey_vision_radius": args.prey_vision_radius,
+        "arena": args.arena,
+        "reward_mode": args.reward_mode,
+        "n_min": args.n_min,
+        "lam": args.lam,
+        "alpha": args.alpha,
+        "p_ext": args.p_ext,
+        "spawn_interval": args.spawn_interval,
+        "spawn_radius": args.spawn_radius,
+    })
+
+    algorithm_config = MappoConfig.get_from_yaml()
+    algorithm_config.lmbda = args.gae_lambda
+    algorithm_config.share_param_critic = args.share_critic_params
+    policy_config = DIALModelConfig(hidden_size=args.hidden_size, message_size=args.message_size)
+    critic_config = MlpConfig.get_from_yaml()
+
+    experiment_config = ExperimentConfig.get_from_yaml()
+    frames_per_batch = args.num_envs * args.rollout_steps
+    experiment_config.train_device = args.device
+    experiment_config.sampling_device = args.device
+    experiment_config.buffer_device = args.device
+    experiment_config.share_policy_params = args.share_policy_params
+    experiment_config.gamma = args.gamma
+    experiment_config.lr = args.learning_rate
+    experiment_config.max_n_iters = args.max_iters
+    experiment_config.max_n_frames = None
+    experiment_config.on_policy_collected_frames_per_batch = frames_per_batch
+    experiment_config.on_policy_n_envs_per_worker = args.num_envs
+    experiment_config.on_policy_n_minibatch_iters = args.update_epochs
+    experiment_config.on_policy_minibatch_size = max(
+        1, (frames_per_batch + args.minibatches - 1) // args.minibatches
+    )
+    experiment_config.evaluation = False
+    experiment_config.evaluation_interval = 40_960
+    experiment_config.loggers = []
+    experiment_config.create_json = False
+    experiment_config.checkpoint_interval = align_frame_interval(
+        args.checkpoint_interval, frames_per_batch
+    )
+    if experiment_config.checkpoint_interval != args.checkpoint_interval:
+        print(
+            f"Aligning checkpoint interval from {args.checkpoint_interval:,} to "
+            f"{experiment_config.checkpoint_interval:,} frames "
+            f"({frames_per_batch:,} frames per batch)."
+        )
+    experiment_config.checkpoint_at_end = True
+    save_folder = Path(args.save_folder)
+    save_folder.mkdir(parents=True, exist_ok=True)
+    experiment_config.save_folder = str(save_folder)
+
+    stats_callback = EpisodeStatsCallback("MAPPO-DIAL", interval=args.stats_interval)
+    experiment = Experiment(
+        task=task,
+        algorithm_config=algorithm_config,
+        model_config=policy_config,
+        critic_model_config=critic_config,
+        seed=args.seed,
+        config=experiment_config,
+        callbacks=[stats_callback],
+    )
+    print("Starting BenchMARL MAPPO with DIAL-style differentiable communication")
+    print(f"  predators: {args.n_predators}; message size: {args.message_size}")
+    print(f"  prey threshold: {args.n_min}; extinction penalty: {args.p_ext}")
+    print("  communication: continuous messages; sender receives gradients from other agents' policy losses")
+    experiment.run()
+
+
+if __name__ == "__main__":
+    # Give pickle a stable import path when launched as a script.
+    sys.modules.setdefault("train_mappo_dial", sys.modules[__name__])
+    main()
