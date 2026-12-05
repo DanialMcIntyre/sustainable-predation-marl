@@ -1,4 +1,8 @@
-"""Train MAPPO with differentiable inter-agent communication (DIAL-style messages)."""
+"""Train MAPPO with differentiable inter-agent communication (DIAL-style messages).
+
+Install dependencies with:
+    pip install benchmarl torchrl vmas numpy matplotlib
+"""
 
 import argparse
 import random
@@ -35,6 +39,27 @@ def _mlp(input_size: int, output_size: int, hidden_size: int) -> nn.Sequential:
     )
 
 
+def _apply_message_gating(
+    messages: torch.Tensor,
+    observations: torch.Tensor,
+    n_agents: int,
+    gating_mode: str,
+) -> torch.Tensor:
+    if gating_mode == "none":
+        return messages
+    if gating_mode != "visible-prey":
+        raise ValueError(f"Unknown message gating mode: {gating_mode}")
+
+    # Each agent observation is [own pos/vel, teammate pos/vel, prey slots, population].
+    prey_start = 4 * n_agents
+    prey_features = observations[..., prey_start:-1]
+    if prey_features.shape[-1] == 0 or prey_features.shape[-1] % 5 != 0:
+        raise ValueError("Observation does not contain the expected prey visibility features.")
+    visible = prey_features.reshape(*prey_features.shape[:-1], -1, 5)[..., 4]
+    sender_sees_prey = visible.gt(0).any(dim=-1).unsqueeze(-1)
+    return messages * sender_sees_prey.to(dtype=messages.dtype)
+
+
 class DIALPolicyModel(Model):
     """Local actor with differentiable messages pooled from other agents."""
 
@@ -42,6 +67,7 @@ class DIALPolicyModel(Model):
         self,
         hidden_size: int,
         message_size: int,
+        message_gating: str = "none",
         **kwargs,
     ):
         input_spec = kwargs.pop("input_spec")
@@ -77,9 +103,12 @@ class DIALPolicyModel(Model):
         )
         if hidden_size <= 0 or message_size <= 0:
             raise ValueError("DIAL hidden and message sizes must be positive.")
+        if message_gating not in {"none", "visible-prey"}:
+            raise ValueError("message_gating must be 'none' or 'visible-prey'.")
 
         self.hidden_size = hidden_size
         self.message_size = message_size
+        self.message_gating = message_gating
         self.observation_size = sum(
             int(torch.tensor(spec.shape[1:]).prod().item())
             for spec in input_spec.values(True, True)
@@ -124,6 +153,9 @@ class DIALPolicyModel(Model):
                  for index in range(self.n_agents)],
                 dim=-2,
             ).tanh()
+        messages = _apply_message_gating(
+            messages, observations, self.n_agents, self.message_gating
+        )
 
         # Each receiver gets the mean message from every other predator.
         if self.n_agents > 1:
@@ -148,6 +180,12 @@ class DIALPolicyModel(Model):
 class DIALModelConfig(ModelConfig):
     hidden_size: int = 128
     message_size: int = 16
+    message_gating: str = "none"
+
+    def __getattr__(self, name):
+        if name == "message_gating":
+            return "none"
+        raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
 
     @staticmethod
     def associated_class() -> Type[Model]:
@@ -184,6 +222,8 @@ class PredatorPreyTask(TaskClass):
             "p_ext": float(cfg.pop("p_ext", 20.0)),
             "spawn_interval": int(cfg.pop("spawn_interval", 50)),
             "spawn_radius": float(cfg.pop("spawn_radius", 0.15)),
+            "penalty_pretrain_frames": int(cfg.pop("penalty_pretrain_frames", 0)),
+            "penalty_ramp_frames": int(cfg.pop("penalty_ramp_frames", 0)),
             "show_vision_ranges": False,
         }
 
@@ -263,9 +303,15 @@ def parse_args():
     parser.add_argument("--save-folder", default="mappo_dial_predator_prey")
     parser.add_argument("--checkpoint-interval", type=int, default=10_000)
     parser.add_argument("--stats-interval", type=int, default=100,
-                        help="Print cumulative episode statistics every N updates")
+                        help="Record rolling episode metrics every N updates")
     parser.add_argument("--message-size", type=int, default=16)
     parser.add_argument("--hidden-size", type=int, default=128)
+    parser.add_argument(
+        "--message-gating",
+        choices=("none", "visible-prey"),
+        default="none",
+        help="Gate each sender's message unless it sees prey; default broadcasts every step.",
+    )
 
     parser.add_argument("--n-predators", type=int, default=3)
     parser.add_argument("--max-prey", type=int, default=10)
@@ -285,6 +331,18 @@ def parse_args():
     parser.add_argument("--p-ext", type=float, default=20.0)
     parser.add_argument("--spawn-interval", type=int, default=50)
     parser.add_argument("--spawn-radius", type=float, default=0.15)
+    parser.add_argument(
+        "--pretrain-frames",
+        type=int,
+        default=0,
+        help="Frames of catch-only pretraining before sustainability penalties; default: disabled.",
+    )
+    parser.add_argument(
+        "--penalty-ramp-frames",
+        type=int,
+        default=0,
+        help="Frames to linearly ramp penalties after pretraining; default: disabled.",
+    )
     parser.add_argument("--share-policy-params", action="store_true")
     parser.add_argument("--share-critic-params", action="store_true")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
@@ -301,6 +359,8 @@ def main():
         raise ValueError("n-min must be between zero and max-prey")
     if args.lam < 0 or args.p_ext < 0:
         raise ValueError("lam and p-ext must be non-negative")
+    if args.pretrain_frames < 0 or args.penalty_ramp_frames < 0:
+        raise ValueError("pretrain-frames and penalty-ramp-frames must be non-negative")
     if args.reward_mode == "eq2" and not 0 < args.alpha < 1:
         raise ValueError("alpha must be between 0 and 1 for eq2")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -331,12 +391,18 @@ def main():
         "p_ext": args.p_ext,
         "spawn_interval": args.spawn_interval,
         "spawn_radius": args.spawn_radius,
+        "penalty_pretrain_frames": args.pretrain_frames,
+        "penalty_ramp_frames": args.penalty_ramp_frames,
     })
 
     algorithm_config = MappoConfig.get_from_yaml()
     algorithm_config.lmbda = args.gae_lambda
     algorithm_config.share_param_critic = args.share_critic_params
-    policy_config = DIALModelConfig(hidden_size=args.hidden_size, message_size=args.message_size)
+    policy_config = DIALModelConfig(
+        hidden_size=args.hidden_size,
+        message_size=args.message_size,
+        message_gating=args.message_gating,
+    )
     critic_config = MlpConfig.get_from_yaml()
 
     experiment_config = ExperimentConfig.get_from_yaml()
@@ -386,6 +452,11 @@ def main():
     print("Starting BenchMARL MAPPO with DIAL-style differentiable communication")
     print(f"  predators: {args.n_predators}; message size: {args.message_size}")
     print(f"  prey threshold: {args.n_min}; extinction penalty: {args.p_ext}")
+    print(
+        f"  reward schedule: {args.pretrain_frames:,} catch-only frames, "
+        f"{args.penalty_ramp_frames:,} penalty-ramp frames"
+    )
+    print(f"  message gating: {args.message_gating}")
     print("  communication: continuous messages; sender receives gradients from other agents' policy losses")
     experiment.run()
 

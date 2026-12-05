@@ -2,7 +2,7 @@
 
 Place this file beside main.py (the file defining Scenario).
 Install dependencies with:
-    pip install benchmarl torchrl vmas numpy
+    pip install benchmarl torchrl vmas numpy matplotlib
 
 BenchMARL handles collection, IPPO, GAE, PPO optimization, and checkpointing.
 The custom VMAS Scenario remains the source of environment dynamics and rewards.
@@ -135,7 +135,7 @@ def parse_args():
     parser.add_argument("--checkpoint-interval", type=int, default=10_000,
                         help="Checkpoint interval in collected frames; 0 disables periodic checkpoints")
     parser.add_argument("--stats-interval", type=int, default=100,
-                        help="Print cumulative episode statistics every N updates")
+                        help="Record rolling episode metrics every N updates")
 
     parser.add_argument("--n-predators", type=int, default=3)
     parser.add_argument("--max-prey", type=int, default=10)

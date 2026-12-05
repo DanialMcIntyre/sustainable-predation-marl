@@ -143,7 +143,7 @@ def parse_args():
     p.add_argument("--checkpoint-interval", type=int, default=10_000,
                    help="Checkpoint interval in collected frames")
     p.add_argument("--stats-interval", type=int, default=100,
-                   help="Print cumulative episode statistics every N updates")
+                   help="Record rolling episode metrics every N updates")
 
     # Environment parameters retained from main.py / the existing IPPO script.
     p.add_argument("--n-predators", type=int, default=3)

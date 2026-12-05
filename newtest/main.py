@@ -10,6 +10,17 @@ DEFAULT_EPISODE_STEPS = 1000
 SHOW_VISION_RANGES = True
 
 
+def penalty_scale_at_frame(frame: int, pretrain_frames: int, ramp_frames: int) -> float:
+    """Return the sustainability-penalty multiplier for a training frame."""
+    if pretrain_frames == 0 and ramp_frames == 0:
+        return 1.0
+    if frame <= pretrain_frames:
+        return 0.0
+    if ramp_frames == 0:
+        return 1.0
+    return min(1.0, (frame - pretrain_frames) / ramp_frames)
+
+
 class Scenario(BaseScenario):
     # Setup the world and its agents/landmarks. Called once at env creation.
     def make_world(self, batch_dim: int, device: torch.device, **kwargs):
@@ -41,6 +52,8 @@ class Scenario(BaseScenario):
         self.lam = kwargs.pop("lam", 0.05)               # eq1 per-step penalty
         self.alpha = kwargs.pop("alpha", 0.3)            # eq2 catch-reward scale
         self.p_ext = kwargs.pop("p_ext", 20.0)           # extinction penalty
+        self.penalty_pretrain_frames = kwargs.pop("penalty_pretrain_frames", 0)
+        self.penalty_ramp_frames = kwargs.pop("penalty_ramp_frames", 0)
 
         if self.max_prey <= 0 or not 0 <= self.init_prey <= self.max_prey:
             raise ValueError("init_prey must be between 0 and max_prey, and max_prey must be positive")
@@ -52,6 +65,8 @@ class Scenario(BaseScenario):
             raise ValueError("n_min must be between 0 and max_prey")
         if self.lam < 0 or self.p_ext < 0:
             raise ValueError("Reward penalties must be non-negative")
+        if self.penalty_pretrain_frames < 0 or self.penalty_ramp_frames < 0:
+            raise ValueError("Penalty schedule frame counts must be non-negative")
         if self.reward_mode not in {"eq1", "eq2"}:
             raise ValueError(f"Unknown reward_mode {self.reward_mode}")
         if self.reward_mode == "eq2" and not 0 < self.alpha < 1:
@@ -60,6 +75,7 @@ class Scenario(BaseScenario):
         self.batch_dim = batch_dim
         self.device = device
         self.dt = 0.1
+        self.training_frames = 0
 
         world = World(
             batch_dim,
@@ -188,14 +204,21 @@ class Scenario(BaseScenario):
         n_alive = self.alive.sum(dim=1).float()
         below = (n_alive < self.n_min).float()
         self.extinct = n_alive == 0
+        penalty_scale = penalty_scale_at_frame(
+            self.training_frames,
+            self.penalty_pretrain_frames,
+            self.penalty_ramp_frames,
+        )
 
         if self.reward_mode == "eq1":
-            r = self.step_catches - self.lam * below
+            r = self.step_catches - self.lam * penalty_scale * below
         elif self.reward_mode == "eq2":
-            r = (1.0 - (1.0 - self.alpha) * below) * self.step_catches
+            r = (1.0 - (1.0 - self.alpha) * penalty_scale * below) * self.step_catches
         else:
             raise ValueError(f"Unknown reward_mode {self.reward_mode}")
-        self.team_reward = r - self.p_ext * self.extinct.float()
+        self.team_reward = r - self.p_ext * penalty_scale * self.extinct.float()
+        # All environments in this VMAS batch advance one frame together.
+        self.training_frames += self.batch_dim
 
     # Prey logic
     def _move_prey(self):
