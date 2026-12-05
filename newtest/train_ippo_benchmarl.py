@@ -1,0 +1,275 @@
+"""Train the custom predator-prey VMAS scenario with BenchMARL IPPO.
+
+Place this file beside main.py (the file defining Scenario).
+Install dependencies with:
+    pip install benchmarl torchrl vmas numpy
+
+BenchMARL handles collection, IPPO, GAE, PPO optimization, and checkpointing.
+The custom VMAS Scenario remains the source of environment dynamics and rewards.
+"""
+
+import argparse
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+from torchrl.envs import VmasEnv
+
+from benchmarl.algorithms import IppoConfig
+from benchmarl.environments import TaskClass
+from benchmarl.experiment import Experiment, ExperimentConfig
+from benchmarl.models.mlp import MlpConfig
+
+from main import DEFAULT_EPISODE_STEPS, Scenario
+
+
+class PredatorPreyTask(TaskClass):
+    """BenchMARL adapter for the custom predator-prey VMAS scenario."""
+
+    def __init__(self, config):
+        super().__init__(name="predator_prey", config=config)
+
+    def get_env_fun(self, num_envs, continuous_actions, seed, device):
+        if not continuous_actions:
+            raise ValueError("PredatorPreyTask only supports continuous actions.")
+
+        cfg = dict(self.config)
+        max_steps = int(cfg.pop("max_steps"))
+        n_predators = int(cfg.pop("n_predators", 3))
+        scenario_kwargs = {
+            "n_predators": n_predators,
+            "max_prey": int(cfg.pop("max_prey", 10)),
+            "init_prey": int(cfg.pop("init_prey", 5)),
+            "predator_speed": float(cfg.pop("predator_speed", 1.0)),
+            "predator_radius": float(cfg.pop("predator_radius", 0.06)),
+            "vision_radius": float(cfg.pop("vision_radius", 0.6)),
+            "prey_speed": float(cfg.pop("prey_speed", 1.3)),
+            "prey_radius": float(cfg.pop("prey_radius", 0.04)),
+            "prey_vision_radius": float(cfg.pop("prey_vision_radius", 0.5)),
+            "arena": float(cfg.pop("arena", 1.5)),
+            "reward_mode": cfg.pop("reward_mode", "eq1"),
+            "n_min": int(cfg.pop("n_min", 0)),
+            "lam": float(cfg.pop("lam", 0.0)),
+            "alpha": float(cfg.pop("alpha", 0.3)),
+            "p_ext": float(cfg.pop("p_ext", 0.0)),
+            "spawn_interval": int(cfg.pop("spawn_interval", 50)),
+            "spawn_radius": float(cfg.pop("spawn_radius", 0.15)),
+            "show_vision_ranges": False,
+        }
+
+        def make_env():
+            return VmasEnv(
+                scenario=Scenario(),
+                num_envs=num_envs,
+                continuous_actions=True,
+                max_steps=max_steps,
+                seed=seed,
+                device=device,
+                group_map={"predators": [f"predator_{i}" for i in range(n_predators)]},
+                **scenario_kwargs,
+            )
+
+        return make_env
+
+    def supports_continuous_actions(self):
+        return True
+
+    def supports_discrete_actions(self):
+        return False
+
+    def max_steps(self, env):
+        return int(self.config["max_steps"])
+
+    def has_render(self, env):
+        return False
+
+    def group_map(self, env):
+        return {"predators": list(env.agent_names)}
+
+    def observation_spec(self, env):
+        observation_spec = env.full_observation_spec_unbatched.clone()
+        for group in self.group_map(env):
+            if "info" in observation_spec[group]:
+                del observation_spec[(group, "info")]
+        return observation_spec
+
+    def info_spec(self, env):
+        info_spec = env.full_observation_spec_unbatched.clone()
+        for group in self.group_map(env):
+            del info_spec[(group, "observation")]
+        for group in self.group_map(env):
+            if "info" in info_spec[group]:
+                return info_spec
+        return None
+
+    def state_spec(self, env):
+        return None
+
+    def action_spec(self, env):
+        return env.full_action_spec_unbatched
+
+    def action_mask_spec(self, env):
+        return None
+
+    @staticmethod
+    def env_name():
+        return "vmas"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--num-envs", type=int, default=32)
+    parser.add_argument("--rollout-steps", type=int, default=128)
+    parser.add_argument("--update-epochs", type=int, default=4)
+    parser.add_argument("--minibatches", type=int, default=8)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
+    parser.add_argument("--max-iters", type=int, default=10000,
+                        help="Maximum BenchMARL training iterations")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--save-folder", default="ippo_predator_prey")
+    parser.add_argument("--checkpoint-interval", type=int, default=10_000,
+                        help="Checkpoint interval in collected frames; 0 disables periodic checkpoints")
+
+    parser.add_argument("--n-predators", type=int, default=3)
+    parser.add_argument("--max-prey", type=int, default=10)
+    parser.add_argument("--init-prey", type=int, default=5)
+    parser.add_argument("--predator-speed", type=float, default=1.0)
+    parser.add_argument("--predator-radius", type=float, default=0.06)
+    parser.add_argument("--vision-radius", type=float, default=0.6)
+    parser.add_argument("--prey-speed", type=float, default=1.3)
+    parser.add_argument("--prey-radius", type=float, default=0.04)
+    parser.add_argument("--prey-vision-radius", type=float, default=0.5)
+    parser.add_argument("--arena", type=float, default=1.5)
+
+    parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
+    parser.add_argument("--n-min", type=int, default=0)
+    parser.add_argument("--lam", type=float, default=0.0)
+    parser.add_argument("--alpha", type=float, default=0.3)
+    parser.add_argument("--p-ext", type=float, default=0.0)
+    parser.add_argument("--spawn-interval", type=int, default=50)
+    parser.add_argument("--spawn-radius", type=float, default=0.15)
+
+    parser.add_argument(
+        "--share-policy-params",
+        action="store_true",
+        help="Share one actor across predators. Default: separate actor parameters.",
+    )
+    parser.add_argument(
+        "--share-critic-params",
+        action="store_true",
+        help="Share critic parameters across predators.",
+    )
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    return parser.parse_args()
+
+
+def align_frame_interval(interval, frames_per_batch):
+    if interval < 0:
+        raise ValueError("checkpoint-interval must be non-negative")
+    if interval == 0:
+        return 0
+    return ((interval + frames_per_batch - 1) // frames_per_batch) * frames_per_batch
+
+
+def main():
+    args = parse_args()
+
+    if args.num_envs < 1 or args.rollout_steps < 1 or args.max_steps < 1:
+        raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
+    if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1:
+        raise ValueError("minibatches, update-epochs, and max-iters must be positive")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is not available.")
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    task = PredatorPreyTask({
+        "max_steps": args.max_steps,
+        "n_predators": args.n_predators,
+        "max_prey": args.max_prey,
+        "init_prey": args.init_prey,
+        "predator_speed": args.predator_speed,
+        "predator_radius": args.predator_radius,
+        "vision_radius": args.vision_radius,
+        "prey_speed": args.prey_speed,
+        "prey_radius": args.prey_radius,
+        "prey_vision_radius": args.prey_vision_radius,
+        "arena": args.arena,
+        "reward_mode": args.reward_mode,
+        "n_min": args.n_min,
+        "lam": args.lam,
+        "alpha": args.alpha,
+        "p_ext": args.p_ext,
+        "spawn_interval": args.spawn_interval,
+        "spawn_radius": args.spawn_radius,
+    })
+
+    algorithm_config = IppoConfig.get_from_yaml()
+    algorithm_config.lmbda = args.gae_lambda
+    algorithm_config.share_param_critic = args.share_critic_params
+
+    model_config = MlpConfig.get_from_yaml()
+    critic_model_config = MlpConfig.get_from_yaml()
+
+    experiment_config = ExperimentConfig.get_from_yaml()
+    experiment_config.train_device = args.device
+    experiment_config.sampling_device = args.device
+    experiment_config.share_policy_params = args.share_policy_params
+    experiment_config.gamma = args.gamma
+    experiment_config.lr = args.learning_rate
+    experiment_config.max_n_iters = args.max_iters
+    experiment_config.max_n_frames = None
+    frames_per_batch = args.num_envs * args.rollout_steps
+    experiment_config.on_policy_collected_frames_per_batch = frames_per_batch
+    experiment_config.on_policy_n_envs_per_worker = args.num_envs
+    experiment_config.on_policy_n_minibatch_iters = args.update_epochs
+    experiment_config.on_policy_minibatch_size = max(
+        1, (frames_per_batch + args.minibatches - 1) // args.minibatches
+    )
+    experiment_config.evaluation = False
+    experiment_config.evaluation_interval = 40_960
+    experiment_config.loggers = []
+    experiment_config.create_json = False
+    experiment_config.checkpoint_interval = align_frame_interval(
+        args.checkpoint_interval, frames_per_batch
+    )
+    if experiment_config.checkpoint_interval != args.checkpoint_interval:
+        print(
+            f"Aligning checkpoint interval from {args.checkpoint_interval:,} to "
+            f"{experiment_config.checkpoint_interval:,} frames "
+            f"({frames_per_batch:,} frames per batch)."
+        )
+    experiment_config.checkpoint_at_end = True
+    save_folder = Path(args.save_folder)
+    save_folder.mkdir(parents=True, exist_ok=True)
+    experiment_config.save_folder = str(save_folder)
+
+    experiment = Experiment(
+        task=task,
+        algorithm_config=algorithm_config,
+        model_config=model_config,
+        critic_model_config=critic_model_config,
+        seed=args.seed,
+        config=experiment_config,
+    )
+
+    print("Starting BenchMARL IPPO on custom predator-prey VMAS scenario")
+    print(f"  Device: {args.device}")
+    print(f"  Environments: {args.num_envs}")
+    print(f"  Frames per batch: {frames_per_batch}")
+    print(f"  Policy parameter sharing: {args.share_policy_params}")
+    print(f"  Critic parameter sharing: {args.share_critic_params}")
+    print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
+    experiment.run()
+
+
+if __name__ == "__main__":
+    main()
