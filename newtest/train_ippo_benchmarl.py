@@ -9,6 +9,7 @@ The custom VMAS Scenario remains the source of environment dynamics and rewards.
 """
 
 import argparse
+import json
 import random
 from pathlib import Path
 
@@ -23,6 +24,13 @@ from benchmarl.models.mlp import MlpConfig
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
 from benchmarl_stats import EpisodeStatsCallback
+from benchmarl_convergence import EpisodeConvergenceCallback, TrainingConverged
+from benchmarl_resume import (
+    ResumeStateCallback,
+    TrainingInterrupted,
+    register_existing_checkpoints,
+    resolve_resume_checkpoint,
+)
 
 
 class PredatorPreyTask(TaskClass):
@@ -124,18 +132,28 @@ def parse_args():
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatches", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
-    parser.add_argument("--max-iters", type=int, default=10000,
-                        help="Maximum BenchMARL training iterations")
+    parser.add_argument("--max-iters", type=int, default=1_000_000,
+                        help="Safety ceiling; training stops earlier when convergence criteria pass")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--save-folder", default="ippo_predator_prey")
+    parser.add_argument("--save-folder", default="ippo_runs")
     parser.add_argument("--checkpoint-interval", type=int, default=10_000,
                         help="Checkpoint interval in collected frames; 0 disables periodic checkpoints")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume from the newest checkpoint in --save-folder")
+    parser.add_argument("--resume-from", default=None,
+                        help="Resume from an explicit BenchMARL checkpoint path")
     parser.add_argument("--stats-interval", type=int, default=100,
                         help="Record rolling episode metrics every N updates")
+    parser.add_argument("--convergence-window", type=int, default=200)
+    parser.add_argument("--convergence-tolerance", type=float, default=0.02)
+    parser.add_argument("--convergence-patience", type=int, default=8)
+    parser.add_argument("--min-episodes", type=int, default=2000)
+    parser.add_argument("--target-catches", type=float, default=5.0)
+    parser.add_argument("--max-extinction-rate", type=float, default=0.05)
 
     parser.add_argument("--n-predators", type=int, default=3)
     parser.add_argument("--max-prey", type=int, default=10)
@@ -185,6 +203,12 @@ def main():
         raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
     if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1 or args.stats_interval < 1:
         raise ValueError("minibatches, update-epochs, and max-iters must be positive")
+    if args.convergence_window < 2 or args.convergence_patience < 1 or args.min_episodes < 1:
+        raise ValueError("convergence-window must be >= 2; patience and min-episodes must be positive")
+    if args.convergence_tolerance <= 0 or args.target_catches < 0:
+        raise ValueError("convergence-tolerance must be positive and target-catches non-negative")
+    if not 0 <= args.max_extinction_rate <= 1:
+        raise ValueError("max-extinction-rate must be between 0 and 1")
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available.")
 
@@ -228,6 +252,8 @@ def main():
     experiment_config.share_policy_params = args.share_policy_params
     experiment_config.gamma = args.gamma
     experiment_config.lr = args.learning_rate
+    experiment_config.clip_grad_norm = True
+    experiment_config.clip_grad_val = 0.5
     experiment_config.max_n_iters = args.max_iters
     experiment_config.max_n_frames = None
     frames_per_batch = args.num_envs * args.rollout_steps
@@ -253,9 +279,27 @@ def main():
     experiment_config.checkpoint_at_end = True
     save_folder = Path(args.save_folder)
     save_folder.mkdir(parents=True, exist_ok=True)
+    resume_checkpoint = resolve_resume_checkpoint(
+        save_folder, args.resume, args.resume_from
+    )
+    if resume_checkpoint is not None:
+        save_folder = resume_checkpoint.parent.parent.parent
+        experiment_config.restore_file = str(resume_checkpoint)
+        print(f"Resuming IPPO from checkpoint: {resume_checkpoint}")
     experiment_config.save_folder = str(save_folder)
 
     stats_callback = EpisodeStatsCallback("IPPO", interval=args.stats_interval)
+    convergence_callback = EpisodeConvergenceCallback(
+        stats_callback=stats_callback,
+        label="IPPO",
+        window_episodes=args.convergence_window,
+        min_episodes=args.min_episodes,
+        tolerance=args.convergence_tolerance,
+        patience=args.convergence_patience,
+        target_catches=args.target_catches,
+        max_extinction_rate=args.max_extinction_rate,
+    )
+    resume_callback = ResumeStateCallback(stats_callback, convergence_callback)
     experiment = Experiment(
         task=task,
         algorithm_config=algorithm_config,
@@ -263,8 +307,10 @@ def main():
         critic_model_config=critic_model_config,
         seed=args.seed,
         config=experiment_config,
-        callbacks=[stats_callback],
+        callbacks=[stats_callback, convergence_callback, resume_callback],
     )
+    if resume_checkpoint is not None:
+        register_existing_checkpoints(experiment, resume_checkpoint)
 
     print("Starting BenchMARL IPPO on custom predator-prey VMAS scenario")
     print(f"  Device: {args.device}")
@@ -273,7 +319,50 @@ def main():
     print(f"  Policy parameter sharing: {args.share_policy_params}")
     print(f"  Critic parameter sharing: {args.share_critic_params}")
     print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
-    experiment.run()
+    print(
+        f"  Convergence: {args.convergence_window}-episode windows, "
+        f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
+    )
+    converged = False
+    interrupted = False
+    previous_signal_handlers = resume_callback.install_signal_handlers()
+    try:
+        experiment.run()
+    except TrainingConverged:
+        converged = True
+    except TrainingInterrupted:
+        interrupted = True
+    finally:
+        resume_callback.restore_signal_handlers(previous_signal_handlers)
+
+    if converged or interrupted:
+        stats_callback._record_stats(experiment.n_iters_performed)
+        stats_callback.write_artifacts()
+    summary = convergence_callback.summary(
+        safety_limit_reached=not converged
+        and experiment.n_iters_performed >= args.max_iters
+    )
+    summary.update({
+        "training_updates": experiment.n_iters_performed,
+        "environment_frames": experiment.total_frames,
+        "seed": args.seed,
+        "configuration": {
+            "reward_mode": args.reward_mode,
+            "n_min": args.n_min,
+            "lam": args.lam,
+            "alpha": args.alpha,
+            "p_ext": args.p_ext,
+            "spawn_interval": args.spawn_interval,
+            "spawn_radius": args.spawn_radius,
+        },
+    })
+    if interrupted:
+        summary["stop_reason"] = "interrupted; checkpoint saved"
+        summary["interrupted"] = True
+    summary_path = Path(experiment.folder_name) / "training_summary.json"
+    with summary_path.open("w", encoding="utf-8") as summary_file:
+        json.dump(summary, summary_file, indent=2)
+    print(f"[convergence][IPPO] {summary['stop_reason']}; summary: {summary_path}")
 
 
 if __name__ == "__main__":

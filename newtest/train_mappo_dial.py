@@ -5,8 +5,11 @@ Install dependencies with:
 """
 
 import argparse
+import json
 import random
 import sys
+import time
+from collections import deque
 from dataclasses import MISSING, dataclass
 from pathlib import Path
 from typing import Sequence, Type
@@ -27,6 +30,13 @@ from tensordict import TensorDictBase
 from main import DEFAULT_EPISODE_STEPS, Scenario
 from train_mappo_benchmarl import align_frame_interval
 from benchmarl_stats import EpisodeStatsCallback
+from benchmarl_resume import (
+    ResumeStateCallback,
+    TrainingInterrupted,
+    register_existing_checkpoints,
+    resolve_resume_checkpoint,
+)
+from benchmarl.experiment import Callback
 
 
 def _mlp(input_size: int, output_size: int, hidden_size: int) -> nn.Sequential:
@@ -283,8 +293,134 @@ class PredatorPreyTask(TaskClass):
         return "vmas"
 
 
+class TrainingConverged(KeyboardInterrupt):
+    """Stop BenchMARL cleanly after saving a converged experiment."""
+
+
+class DIALConvergenceCallback(Callback):
+    def __init__(
+        self,
+        stats_callback,
+        window_episodes,
+        min_episodes,
+        tolerance,
+        patience,
+        target_catches,
+        max_extinction_rate,
+    ):
+        super().__init__()
+        self.stats_callback = stats_callback
+        self.window_episodes = window_episodes
+        self.min_episodes = min_episodes
+        self.tolerance = tolerance
+        self.patience = patience
+        self.target_catches = target_catches
+        self.max_extinction_rate = max_extinction_rate
+        self.episodes = deque(maxlen=window_episodes * 2)
+        self.completed_episodes = 0
+        self.checked_windows = 0
+        self.stable_checks = 0
+        self.converged = False
+        self.history = []
+
+    def on_batch_collected(self, batch):
+        new_episodes = self.stats_callback._new_episodes
+        self.episodes.extend(new_episodes)
+        self.completed_episodes += len(new_episodes)
+
+    def on_train_end(self, training_td, group):
+        available_windows = self.completed_episodes // self.window_episodes
+        if (
+            available_windows <= self.checked_windows
+            or available_windows < 2
+            or self.completed_episodes < self.min_episodes
+        ):
+            return
+
+        self.checked_windows = available_windows
+        previous = list(self.episodes)[:self.window_episodes]
+        current = list(self.episodes)[self.window_episodes:]
+        if len(previous) != self.window_episodes or len(current) != self.window_episodes:
+            return
+
+        previous_means = [
+            sum(episode[index] for episode in previous) / self.window_episodes
+            for index in range(4)
+        ]
+        current_means = [
+            sum(episode[index] for episode in current) / self.window_episodes
+            for index in range(4)
+        ]
+        changes = [
+            abs(now - before) / max(1.0, abs(now), abs(before))
+            for before, now in zip(previous_means, current_means)
+        ]
+        max_change = max(changes)
+        performance_gate = (
+            current_means[1] >= self.target_catches
+            and current_means[3] <= self.max_extinction_rate
+        )
+        self.stable_checks = (
+            self.stable_checks + 1
+            if max_change <= self.tolerance and performance_gate
+            else 0
+        )
+        self.converged = self.stable_checks >= self.patience
+        self.history.append({
+            "episodes": self.checked_windows * self.window_episodes,
+            "mean_return": current_means[0],
+            "mean_catches": current_means[1],
+            "mean_population_ratio": current_means[2],
+            "extinction_rate": current_means[3],
+            "max_normalized_change": max_change,
+            "performance_gate": performance_gate,
+            "stable_checks": self.stable_checks,
+            "converged": self.converged,
+        })
+        print(
+            f"[convergence][MAPPO-DIAL] episodes={self.checked_windows * self.window_episodes} "
+            f"change={max_change:.4f} stable={self.stable_checks}/{self.patience} "
+            f"performance_gate={performance_gate}"
+        )
+
+        if self.converged:
+            self.experiment.collector.update_policy_weights_()
+            self.experiment.n_iters_performed += 1
+            self.experiment._save_experiment()
+            raise TrainingConverged("DIAL convergence criteria satisfied")
+
+    def summary(self, safety_limit_reached=False):
+        return {
+            "algorithm": "MAPPO-DIAL",
+            "converged": self.converged,
+            "stop_reason": (
+                "converged"
+                if self.converged
+                else "maximum safety iterations reached"
+                if safety_limit_reached
+                else "training stopped before convergence"
+            ),
+            "completed_episodes": self.completed_episodes,
+            "stable_checks": self.stable_checks,
+            "convergence": {
+                "window_episodes": self.window_episodes,
+                "minimum_episodes": self.min_episodes,
+                "tolerance": self.tolerance,
+                "patience": self.patience,
+                "target_catches_per_episode": self.target_catches,
+                "maximum_extinction_rate": self.max_extinction_rate,
+            },
+            "history": self.history,
+        }
+
+
 # Keep checkpoint-pickled classes importable when this file was launched as a script.
-for _checkpoint_class in (DIALPolicyModel, DIALModelConfig, PredatorPreyTask):
+for _checkpoint_class in (
+    DIALPolicyModel,
+    DIALModelConfig,
+    PredatorPreyTask,
+    DIALConvergenceCallback,
+):
     _checkpoint_class.__module__ = "train_mappo_dial"
 
 
@@ -298,12 +434,27 @@ def parse_args():
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
-    parser.add_argument("--max-iters", type=int, default=10000)
+    parser.add_argument(
+        "--max-iters",
+        type=int,
+        default=1_000_000,
+        help="Safety ceiling; training stops earlier when convergence criteria pass.",
+    )
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--save-folder", default="mappo_dial_predator_prey")
+    parser.add_argument("--save-folder", default="mappo_dial_runs")
     parser.add_argument("--checkpoint-interval", type=int, default=10_000)
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume from the newest checkpoint in --save-folder")
+    parser.add_argument("--resume-from", default=None,
+                        help="Resume from an explicit BenchMARL checkpoint path")
     parser.add_argument("--stats-interval", type=int, default=100,
                         help="Record rolling episode metrics every N updates")
+    parser.add_argument("--convergence-window", type=int, default=200)
+    parser.add_argument("--convergence-tolerance", type=float, default=0.02)
+    parser.add_argument("--convergence-patience", type=int, default=8)
+    parser.add_argument("--min-episodes", type=int, default=2000)
+    parser.add_argument("--target-catches", type=float, default=5.0)
+    parser.add_argument("--max-extinction-rate", type=float, default=0.05)
     parser.add_argument("--message-size", type=int, default=16)
     parser.add_argument("--hidden-size", type=int, default=128)
     parser.add_argument(
@@ -361,6 +512,12 @@ def main():
         raise ValueError("lam and p-ext must be non-negative")
     if args.pretrain_frames < 0 or args.penalty_ramp_frames < 0:
         raise ValueError("pretrain-frames and penalty-ramp-frames must be non-negative")
+    if args.convergence_window < 2 or args.convergence_patience < 1 or args.min_episodes < 1:
+        raise ValueError("convergence-window must be >= 2; patience and min-episodes must be positive")
+    if args.convergence_tolerance <= 0 or args.target_catches < 0:
+        raise ValueError("convergence-tolerance must be positive and target-catches non-negative")
+    if not 0 <= args.max_extinction_rate <= 1:
+        raise ValueError("max-extinction-rate must be between 0 and 1")
     if args.reward_mode == "eq2" and not 0 < args.alpha < 1:
         raise ValueError("alpha must be between 0 and 1 for eq2")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -437,9 +594,26 @@ def main():
     experiment_config.checkpoint_at_end = True
     save_folder = Path(args.save_folder)
     save_folder.mkdir(parents=True, exist_ok=True)
+    resume_checkpoint = resolve_resume_checkpoint(
+        save_folder, args.resume, args.resume_from
+    )
+    if resume_checkpoint is not None:
+        save_folder = resume_checkpoint.parent.parent.parent
+        experiment_config.restore_file = str(resume_checkpoint)
+        print(f"Resuming MAPPO-DIAL from checkpoint: {resume_checkpoint}")
     experiment_config.save_folder = str(save_folder)
 
     stats_callback = EpisodeStatsCallback("MAPPO-DIAL", interval=args.stats_interval)
+    convergence_callback = DIALConvergenceCallback(
+        stats_callback=stats_callback,
+        window_episodes=args.convergence_window,
+        min_episodes=args.min_episodes,
+        tolerance=args.convergence_tolerance,
+        patience=args.convergence_patience,
+        target_catches=args.target_catches,
+        max_extinction_rate=args.max_extinction_rate,
+    )
+    resume_callback = ResumeStateCallback(stats_callback, convergence_callback)
     experiment = Experiment(
         task=task,
         algorithm_config=algorithm_config,
@@ -447,8 +621,11 @@ def main():
         critic_model_config=critic_config,
         seed=args.seed,
         config=experiment_config,
-        callbacks=[stats_callback],
+        callbacks=[stats_callback, convergence_callback, resume_callback],
     )
+    if resume_checkpoint is not None:
+        register_existing_checkpoints(experiment, resume_checkpoint)
+    training_started = time.perf_counter()
     print("Starting BenchMARL MAPPO with DIAL-style differentiable communication")
     print(f"  predators: {args.n_predators}; message size: {args.message_size}")
     print(f"  prey threshold: {args.n_min}; extinction penalty: {args.p_ext}")
@@ -456,9 +633,47 @@ def main():
         f"  reward schedule: {args.pretrain_frames:,} catch-only frames, "
         f"{args.penalty_ramp_frames:,} penalty-ramp frames"
     )
+    print(
+        f"  convergence: {args.convergence_window}-episode windows, "
+        f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
+    )
+    print(f"  safety ceiling: {args.max_iters:,} updates")
     print(f"  message gating: {args.message_gating}")
     print("  communication: continuous messages; sender receives gradients from other agents' policy losses")
-    experiment.run()
+    converged = False
+    interrupted = False
+    previous_signal_handlers = resume_callback.install_signal_handlers()
+    try:
+        experiment.run()
+    except TrainingConverged:
+        converged = True
+    except TrainingInterrupted:
+        interrupted = True
+    finally:
+        resume_callback.restore_signal_handlers(previous_signal_handlers)
+
+    if converged or interrupted:
+        stats_callback._record_stats(experiment.n_iters_performed)
+        stats_callback.write_artifacts()
+    summary = convergence_callback.summary(
+        safety_limit_reached=not converged
+        and experiment.n_iters_performed >= args.max_iters
+    )
+    summary.update({
+        "training_updates": experiment.n_iters_performed,
+        "environment_frames": experiment.total_frames,
+        "training_seconds": time.perf_counter() - training_started,
+        "message_size": args.message_size,
+        "message_gating": args.message_gating,
+        "save_folder": str(save_folder.resolve()),
+    })
+    if interrupted:
+        summary["stop_reason"] = "interrupted; checkpoint saved"
+        summary["interrupted"] = True
+    summary_path = Path(experiment.folder_name) / "training_summary.json"
+    with summary_path.open("w", encoding="utf-8") as summary_file:
+        json.dump(summary, summary_file, indent=2)
+    print(f"[convergence][MAPPO-DIAL] {summary['stop_reason']}; summary: {summary_path}")
 
 
 if __name__ == "__main__":

@@ -191,6 +191,13 @@ class Scenario(BaseScenario):
     def post_step(self):
         """Detect captures, remove prey, compute the shared team reward."""
         pred_pos = torch.stack([a.state.pos for a in self.world.agents], dim=1)  # [B, n, 2]
+        for agent in self.world.agents:
+            if not torch.isfinite(agent.state.pos).all():
+                raise RuntimeError(f"Invalid position: {agent.name}")
+
+            if not torch.isfinite(agent.state.vel).all():
+                raise RuntimeError(f"Invalid velocity: {agent.name}")
+        
         d = torch.cdist(pred_pos, self.prey_pos)                                 # [B, n, P]
         hit = (d < (self.predator_radius + self.prey_radius)) & self.alive.unsqueeze(1)
 
@@ -283,7 +290,16 @@ class Scenario(BaseScenario):
         prey_obs = torch.cat([rel_pos * vis, rel_vel * vis, vis], dim=-1).reshape(self.batch_dim, -1)
 
         pop = (self.alive.sum(dim=1, keepdim=True).float() / self.max_prey)
-        return torch.cat(own + mates + [prey_obs, pop], dim=-1)
+        obs = torch.cat(own + mates + [prey_obs, pop], dim=-1)
+
+        if not torch.isfinite(obs).all():
+            bad = ~torch.isfinite(obs)
+            raise RuntimeError(
+                f"NaN/Inf in observation for {agent.name}: "
+                f"{obs[bad]}"
+            )
+
+        return obs
 
     def reward(self, agent: Agent):
         # Shared team reward, computed once in post_step()

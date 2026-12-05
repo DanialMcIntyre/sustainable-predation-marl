@@ -24,6 +24,7 @@ class EpisodeStatsCallback(Callback):
         self._episode_catches = None
         self._episode_population_sum = None
         self._episode_steps = None
+        self._new_episodes = []
         self._completed_episodes = 0
         self._recent_episodes = deque(maxlen=100)
         self._history = []
@@ -39,6 +40,7 @@ class EpisodeStatsCallback(Callback):
             raise ValueError("Environment count changed during training collection")
 
     def on_batch_collected(self, batch):
+        self._new_episodes = []
         reward = batch.get(("next", self.group, "reward")).detach().cpu()
         done = batch.get(("next", "done")).squeeze(-1).detach().cpu()
         info = batch.get(("next", self.group, "info"))
@@ -64,6 +66,7 @@ class EpisodeStatsCallback(Callback):
                     float(extinct[env_index, step, 0, 0].item() > 0.5),
                     self._episode_steps[env_index].item(),
                 )
+                self._new_episodes.append(episode_result)
                 self._recent_episodes.append(episode_result)
                 self._completed_episodes += 1
                 self._episode_return[env_index] = 0
