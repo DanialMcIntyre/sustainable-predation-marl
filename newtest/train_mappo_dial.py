@@ -6,6 +6,7 @@ Install dependencies with:
 
 import argparse
 import json
+import pickle
 import random
 import sys
 import time
@@ -17,7 +18,7 @@ from typing import Sequence, Type
 import numpy as np
 import torch
 from torch import nn
-from torchrl.data import Composite
+from torchrl.data import Composite, Unbounded
 from torchrl.envs import VmasEnv
 
 from benchmarl.algorithms import MappoConfig
@@ -28,8 +29,9 @@ from benchmarl.models.mlp import MlpConfig
 from tensordict import TensorDictBase
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
+from benchmarl_mappo import LegacyAlignedMappoConfig, LegacyCentralCriticConfig
 from train_mappo_benchmarl import align_frame_interval
-from benchmarl_stats import EpisodeStatsCallback
+from benchmarl_stats import CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
 from benchmarl_resume import (
     ResumeStateCallback,
     TrainingInterrupted,
@@ -78,6 +80,7 @@ class DIALPolicyModel(Model):
         hidden_size: int,
         message_size: int,
         message_gating: str = "none",
+        actor_distribution: str = "benchmarl",
         **kwargs,
     ):
         input_spec = kwargs.pop("input_spec")
@@ -124,11 +127,19 @@ class DIALPolicyModel(Model):
             for spec in input_spec.values(True, True)
         )
         self.output_size = int(output_spec[self.out_key].shape[-1])
+        self.actor_distribution = actor_distribution
+        if actor_distribution not in {"legacy", "benchmarl"}:
+            raise ValueError("Invalid actor distribution")
+        head_size = self.output_size // 2 if actor_distribution == "legacy" else self.output_size
+        if actor_distribution == "legacy":
+            self.log_standard_deviation = nn.Parameter(
+                torch.zeros(1 if share_params else n_agents, head_size, device=device)
+            )
 
         if share_params:
             self.message_encoder = _mlp(self.observation_size, message_size, hidden_size)
             self.policy_heads = _mlp(
-                self.observation_size + message_size, self.output_size, hidden_size
+                self.observation_size + message_size, head_size, hidden_size
             )
         else:
             self.message_encoders = nn.ModuleList(
@@ -136,7 +147,7 @@ class DIALPolicyModel(Model):
             )
             self.policy_heads = nn.ModuleList(
                 [
-                    _mlp(self.observation_size + message_size, self.output_size, hidden_size)
+                    _mlp(self.observation_size + message_size, head_size, hidden_size)
                     for _ in range(n_agents)
                 ]
             )
@@ -182,6 +193,8 @@ class DIALPolicyModel(Model):
                  for index in range(self.n_agents)],
                 dim=-2,
             )
+        if self.actor_distribution == "legacy":
+            logits = torch.cat((logits, self.log_standard_deviation.expand_as(logits)), dim=-1)
         tensordict.set(self.out_key, logits)
         return tensordict
 
@@ -191,10 +204,13 @@ class DIALModelConfig(ModelConfig):
     hidden_size: int = 128
     message_size: int = 16
     message_gating: str = "none"
+    actor_distribution: str = "benchmarl"
 
     def __getattr__(self, name):
         if name == "message_gating":
             return "none"
+        if name == "actor_distribution":
+            return "benchmarl"
         raise AttributeError(f"{type(self).__name__!s} has no attribute {name!r}")
 
     @staticmethod
@@ -280,7 +296,10 @@ class PredatorPreyTask(TaskClass):
         return spec if any("info" in spec[group] for group in self.group_map(env)) else None
 
     def state_spec(self, env):
-        return None
+        if self.config.get("critic_state", "observations") == "observations":
+            return None
+        state_size = 4 * int(self.config.get("n_predators", 3)) + 5 * int(self.config.get("max_prey", 10))
+        return Composite({"state": Unbounded(shape=(state_size,), device=env.device)})
 
     def action_spec(self, env):
         return env.full_action_spec_unbatched
@@ -430,9 +449,15 @@ def parse_args():
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatches", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--clip-coefficient", type=float, default=0.2)
+    parser.add_argument("--entropy-coefficient", type=float, default=0.02)
+    parser.add_argument("--value-coefficient", type=float, default=0.25)
+    parser.add_argument("--cpu-threads", type=int, default=1)
+    parser.add_argument("--distance-shaping-coefficient", type=float, default=0.25)
+    parser.add_argument("--critic-state", choices=("full", "observations"), default="full")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
     parser.add_argument(
         "--max-iters",
@@ -442,7 +467,8 @@ def parse_args():
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--save-folder", default="mappo_dial_runs")
-    parser.add_argument("--checkpoint-interval", type=int, default=10_000)
+    parser.add_argument("--checkpoint-interval", type=int, default=None,
+                        help="Checkpoint interval in frames (default: 50 updates; 0 disables)")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from the newest checkpoint in --save-folder")
     parser.add_argument("--resume-from", default=None,
@@ -457,6 +483,7 @@ def parse_args():
     parser.add_argument("--max-extinction-rate", type=float, default=0.05)
     parser.add_argument("--message-size", type=int, default=16)
     parser.add_argument("--hidden-size", type=int, default=128)
+    parser.add_argument("--actor-distribution", choices=("legacy", "benchmarl"), default="legacy")
     parser.add_argument(
         "--message-gating",
         choices=("none", "visible-prey"),
@@ -500,12 +527,47 @@ def parse_args():
     return parser.parse_args()
 
 
+def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, experiment):
+    with (checkpoint.parent.parent / "config.pkl").open("rb") as config_file:
+        pickle.load(config_file)
+        saved_task = pickle.load(config_file)
+        saved_algorithm = pickle.load(config_file)
+        saved_policy = pickle.load(config_file)
+        pickle.load(config_file)
+        saved_experiment = pickle.load(config_file)
+        saved_critic = pickle.load(config_file)
+    mismatches = []
+    for key in ("n_predators", "max_prey"):
+        if saved_task.get(key) != task.config[key]:
+            mismatches.append(f"--{key.replace('_', '-')} {saved_task.get(key)}")
+    saved_critic_state = saved_task.get("critic_state", "observations")
+    if saved_critic_state != task.config["critic_state"]:
+        mismatches.append(f"--critic-state {saved_critic_state}")
+    for key in ("hidden_size", "message_size", "message_gating", "actor_distribution"):
+        if getattr(saved_policy, key) != getattr(policy, key):
+            mismatches.append(f"--{key.replace('_', '-')} {getattr(saved_policy, key)}")
+    if type(saved_critic) is not type(critic) and saved_critic_state == task.config["critic_state"]:
+        mismatches.append("matching critic architecture")
+    if saved_algorithm.share_param_critic != algorithm.share_param_critic:
+        mismatches.append("matching --share-critic-params setting")
+    if saved_experiment.share_policy_params != experiment.share_policy_params:
+        mismatches.append("matching --share-policy-params setting")
+    if mismatches:
+        raise ValueError(
+            "Checkpoint architecture does not match this run. Resume with "
+            + ", ".join(mismatches)
+            + ", or start a new run without --resume. Existing run was not modified."
+        )
+
+
 def main():
     args = parse_args()
     if min(args.num_envs, args.rollout_steps, args.max_steps, args.max_iters,
            args.update_epochs, args.minibatches, args.message_size, args.hidden_size,
-           args.stats_interval) <= 0:
+           args.stats_interval, args.cpu_threads) <= 0:
         raise ValueError("Environment, PPO, and DIAL dimensions/counts must be positive")
+    if args.learning_rate <= 0 or min(args.clip_coefficient, args.entropy_coefficient, args.value_coefficient, args.distance_shaping_coefficient) < 0:
+        raise ValueError("Learning rate must be positive and PPO coefficients non-negative")
     if not 0 <= args.n_min <= args.max_prey:
         raise ValueError("n-min must be between zero and max-prey")
     if args.lam < 0 or args.p_ext < 0:
@@ -526,11 +588,13 @@ def main():
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    torch.set_num_threads(args.cpu_threads)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
     task = PredatorPreyTask({
         "max_steps": args.max_steps,
+        "critic_state": args.critic_state,
         "n_predators": args.n_predators,
         "max_prey": args.max_prey,
         "init_prey": args.init_prey,
@@ -552,15 +616,23 @@ def main():
         "penalty_ramp_frames": args.penalty_ramp_frames,
     })
 
-    algorithm_config = MappoConfig.get_from_yaml()
+    algorithm_config = LegacyAlignedMappoConfig(**vars(MappoConfig.get_from_yaml()))
     algorithm_config.lmbda = args.gae_lambda
     algorithm_config.share_param_critic = args.share_critic_params
+    algorithm_config.clip_epsilon = args.clip_coefficient
+    algorithm_config.entropy_coef = args.entropy_coefficient
+    algorithm_config.critic_coef = args.value_coefficient
+    if args.actor_distribution == "legacy":
+        algorithm_config.scale_mapping = "exp"
     policy_config = DIALModelConfig(
         hidden_size=args.hidden_size,
         message_size=args.message_size,
         message_gating=args.message_gating,
+        actor_distribution=args.actor_distribution,
     )
     critic_config = MlpConfig.get_from_yaml()
+    if args.critic_state == "full" and not args.share_critic_params:
+        critic_config = LegacyCentralCriticConfig(**vars(critic_config))
 
     experiment_config = ExperimentConfig.get_from_yaml()
     frames_per_batch = args.num_envs * args.rollout_steps
@@ -570,6 +642,9 @@ def main():
     experiment_config.share_policy_params = args.share_policy_params
     experiment_config.gamma = args.gamma
     experiment_config.lr = args.learning_rate
+    experiment_config.adam_eps = 1e-5
+    experiment_config.clip_grad_norm = True
+    experiment_config.clip_grad_val = 0.5
     experiment_config.max_n_iters = args.max_iters
     experiment_config.max_n_frames = None
     experiment_config.on_policy_collected_frames_per_batch = frames_per_batch
@@ -582,12 +657,15 @@ def main():
     experiment_config.evaluation_interval = 40_960
     experiment_config.loggers = []
     experiment_config.create_json = False
+    checkpoint_interval = args.checkpoint_interval
+    if checkpoint_interval is None:
+        checkpoint_interval = 50 * frames_per_batch
     experiment_config.checkpoint_interval = align_frame_interval(
-        args.checkpoint_interval, frames_per_batch
+        checkpoint_interval, frames_per_batch
     )
-    if experiment_config.checkpoint_interval != args.checkpoint_interval:
+    if experiment_config.checkpoint_interval != checkpoint_interval:
         print(
-            f"Aligning checkpoint interval from {args.checkpoint_interval:,} to "
+            f"Aligning checkpoint interval from {checkpoint_interval:,} to "
             f"{experiment_config.checkpoint_interval:,} frames "
             f"({frames_per_batch:,} frames per batch)."
         )
@@ -598,12 +676,19 @@ def main():
         save_folder, args.resume, args.resume_from
     )
     if resume_checkpoint is not None:
+        validate_resume_architecture(
+            resume_checkpoint, task, policy_config, critic_config, algorithm_config, experiment_config
+        )
         save_folder = resume_checkpoint.parent.parent.parent
         experiment_config.restore_file = str(resume_checkpoint)
         print(f"Resuming MAPPO-DIAL from checkpoint: {resume_checkpoint}")
     experiment_config.save_folder = str(save_folder)
 
     stats_callback = EpisodeStatsCallback("MAPPO-DIAL", interval=args.stats_interval)
+    shaping_callback = DistanceShapingCallback(
+        args.distance_shaping_coefficient, args.gamma, clamp_reward=False
+    )
+    state_callbacks = [CentralStateCallback()] if args.critic_state == "full" else []
     convergence_callback = DIALConvergenceCallback(
         stats_callback=stats_callback,
         window_episodes=args.convergence_window,
@@ -621,7 +706,7 @@ def main():
         critic_model_config=critic_config,
         seed=args.seed,
         config=experiment_config,
-        callbacks=[stats_callback, convergence_callback, resume_callback],
+        callbacks=[stats_callback, shaping_callback, *state_callbacks, convergence_callback, resume_callback],
     )
     if resume_checkpoint is not None:
         register_existing_checkpoints(experiment, resume_checkpoint)

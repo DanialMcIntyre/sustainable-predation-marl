@@ -12,6 +12,37 @@ import torch
 from benchmarl.experiment import Callback
 
 
+class CentralStateCallback(Callback):
+    def __init__(self, group: str = "predators"):
+        super().__init__()
+        self.group = group
+
+    def on_batch_collected(self, batch):
+        batch.set("state", batch.get((self.group, "info", "central_state"))[..., 0, :])
+        batch.set(("next", "state"), batch.get(("next", self.group, "info", "central_state"))[..., 0, :])
+
+
+class DistanceShapingCallback(Callback):
+    def __init__(self, coefficient: float, gamma: float, group: str = "predators", clamp_reward: bool = True):
+        super().__init__()
+        self.coefficient = coefficient
+        self.gamma = gamma
+        self.group = group
+        self.clamp_reward = clamp_reward
+
+    def on_batch_collected(self, batch):
+        if not self.coefficient:
+            return
+        reward = batch.get(("next", self.group, "reward"))
+        current = batch.get((self.group, "info", "hunt_potential"))
+        following = batch.get(("next", self.group, "info", "hunt_potential"))
+        done = batch.get(("next", "done")).unsqueeze(-2).to(reward.dtype)
+        shaped = reward + self.coefficient * (self.gamma * following * (1 - done) - current)
+        if self.clamp_reward:
+            shaped = shaped.clamp(-1.0, 1.0)
+        batch.set(("next", self.group, "reward"), shaped)
+
+
 class EpisodeStatsCallback(Callback):
     def __init__(self, label: str, interval: int = 100, group: str = "predators"):
         super().__init__()

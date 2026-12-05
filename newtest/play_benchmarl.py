@@ -14,9 +14,11 @@ from benchmarl.experiment import Experiment
 from main import SHOW_VISION_RANGES
 
 
-def _latest_checkpoint(algorithm: str) -> Path:
-    checkpoint_root = Path(__file__).resolve().parent / f"{algorithm.lower()}_predator_prey"
-    checkpoints = list(checkpoint_root.glob("*/checkpoints/checkpoint_*.pt"))
+def _latest_checkpoint(algorithm: str, folder: Path | None = None) -> Path:
+    checkpoint_root = (folder or Path(__file__).resolve().parent / f"{algorithm.lower()}_runs").expanduser().resolve()
+    if not checkpoint_root.is_dir():
+        raise FileNotFoundError(f"Checkpoint folder not found: {checkpoint_root}")
+    checkpoints = [path for path in checkpoint_root.rglob("checkpoint_*.pt") if path.is_file()]
     if not checkpoints:
         raise FileNotFoundError(
             f"No {algorithm} checkpoints found under {checkpoint_root}. "
@@ -27,10 +29,16 @@ def _latest_checkpoint(algorithm: str) -> Path:
 
 def _parse_args(algorithm: str):
     parser = argparse.ArgumentParser(description=f"Play a trained BenchMARL {algorithm} predator team.")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--checkpoint",
         type=Path,
         help="Checkpoint path; defaults to the most recently saved checkpoint for this algorithm.",
+    )
+    source.add_argument(
+        "--folder",
+        type=Path,
+        help="Search this folder and its subfolders for the most recently saved checkpoint.",
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--frame-delay", type=float, default=0.05)
@@ -42,7 +50,7 @@ def run_playback(algorithm: str):
     if args.frame_delay < 0:
         raise ValueError("--frame-delay must be non-negative")
 
-    checkpoint_path = (args.checkpoint or _latest_checkpoint(algorithm)).expanduser().resolve()
+    checkpoint_path = (args.checkpoint or _latest_checkpoint(algorithm, args.folder)).expanduser().resolve()
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 

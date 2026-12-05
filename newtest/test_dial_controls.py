@@ -2,7 +2,10 @@ import unittest
 from dataclasses import asdict
 
 import torch
+from tensordict import TensorDict
+from torchrl.data import Composite, Unbounded
 
+from benchmarl_stats import DistanceShapingCallback
 from main import penalty_scale_at_frame
 from train_mappo_dial import DIALModelConfig, _apply_message_gating
 
@@ -56,6 +59,31 @@ class MessageGatingTests(unittest.TestCase):
         legacy_config.__dict__.update(hidden_size=128, message_size=16)
 
         self.assertEqual(asdict(legacy_config)["message_gating"], "none")
+
+    def test_legacy_actor_preserves_cross_agent_message_gradients(self):
+        input_spec = Composite({"predators": Composite({"observation": Unbounded(shape=(2, 19))}, shape=(2,))})
+        output_spec = Composite({"predators": Composite({"logits": Unbounded(shape=(2, 4))}, shape=(2,))})
+        model = DIALModelConfig(hidden_size=8, message_size=3, actor_distribution="legacy").get_model(
+            input_spec=input_spec, output_spec=output_spec, agent_group="predators",
+            input_has_agent_dim=True, n_agents=2, centralised=False, share_params=False,
+            device="cpu", action_spec=Composite(),
+        )
+        batch = TensorDict({("predators", "observation"): torch.randn(1, 2, 19)}, batch_size=[1])
+        output = model(batch).get(("predators", "logits"))
+        self.assertEqual(tuple(output.shape), (1, 2, 4))
+        output[0, 0, :2].sum().backward()
+        sender_gradient = model.message_encoders[1][0].weight.grad
+        self.assertIsNotNone(sender_gradient)
+        self.assertGreater(sender_gradient.abs().sum().item(), 0)
+
+    def test_unclipped_shaping_preserves_extinction_penalty(self):
+        batch = TensorDict({}, batch_size=[1, 1])
+        batch.set(("predators", "info", "hunt_potential"), torch.tensor([[[[-1.0]]]]))
+        batch.set(("next", "predators", "info", "hunt_potential"), torch.tensor([[[[0.0]]]]))
+        batch.set(("next", "predators", "reward"), torch.tensor([[[[-20.0]]]]))
+        batch.set(("next", "done"), torch.tensor([[[True]]]))
+        DistanceShapingCallback(0.25, 0.99, clamp_reward=False).on_batch_collected(batch)
+        torch.testing.assert_close(batch.get(("next", "predators", "reward")), torch.tensor([[[[-19.75]]]]))
 
 
 if __name__ == "__main__":

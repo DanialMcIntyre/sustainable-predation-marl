@@ -10,6 +10,7 @@ The custom VMAS Scenario remains the source of environment dynamics and rewards.
 
 import argparse
 import json
+import pickle
 import random
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from benchmarl.experiment import Experiment, ExperimentConfig
 from benchmarl.models.mlp import MlpConfig
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
+from benchmarl_ippo import LegacyAlignedIppoConfig
+from benchmarl_mappo import LegacyActorConfig
 from benchmarl_stats import EpisodeStatsCallback
 from benchmarl_convergence import EpisodeConvergenceCallback, TrainingConverged
 from benchmarl_resume import (
@@ -132,16 +135,23 @@ def parse_args():
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatches", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=5e-5)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--clip-coefficient", type=float, default=0.2)
+    parser.add_argument("--entropy-coefficient", type=float, default=0.01)
+    parser.add_argument("--value-coefficient", type=float, default=0.25)
+    parser.add_argument("--actor-hidden-size", type=int, default=128)
+    parser.add_argument("--critic-hidden-size", type=int, default=128)
+    parser.add_argument("--actor-distribution", choices=("legacy", "benchmarl"), default="legacy")
+    parser.add_argument("--cpu-threads", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
     parser.add_argument("--max-iters", type=int, default=1_000_000,
                         help="Safety ceiling; training stops earlier when convergence criteria pass")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--save-folder", default="ippo_runs")
-    parser.add_argument("--checkpoint-interval", type=int, default=10_000,
-                        help="Checkpoint interval in collected frames; 0 disables periodic checkpoints")
+    parser.add_argument("--checkpoint-interval", type=int, default=None,
+                        help="Checkpoint interval in frames (default: 10 updates; 0 disables)")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from the newest checkpoint in --save-folder")
     parser.add_argument("--resume-from", default=None,
@@ -196,6 +206,40 @@ def align_frame_interval(interval, frames_per_batch):
     return ((interval + frames_per_batch - 1) // frames_per_batch) * frames_per_batch
 
 
+def validate_resume_architecture(checkpoint, task_config, model_config, critic_model_config, algorithm_config, experiment_config):
+    with (checkpoint.parent.parent / "config.pkl").open("rb") as config_file:
+        pickle.load(config_file)
+        saved_task = pickle.load(config_file)
+        saved_algorithm = pickle.load(config_file)
+        saved_model = pickle.load(config_file)
+        pickle.load(config_file)
+        saved_experiment = pickle.load(config_file)
+        saved_critic_model = pickle.load(config_file)
+    mismatches = []
+    for key in ("n_predators", "max_prey"):
+        if saved_task.get(key) != task_config[key]:
+            mismatches.append(f"--{key.replace('_', '-')} {saved_task.get(key)}")
+    if list(saved_model.num_cells) != list(model_config.num_cells):
+        mismatches.append(f"--actor-hidden-size {saved_model.num_cells[0]}")
+    if list(saved_critic_model.num_cells) != list(critic_model_config.num_cells):
+        mismatches.append(f"--critic-hidden-size {saved_critic_model.num_cells[0]}")
+    if type(saved_model) is not type(model_config):
+        distribution = "legacy" if isinstance(saved_model, LegacyActorConfig) else "benchmarl"
+        mismatches.append(f"--actor-distribution {distribution}")
+    if type(saved_critic_model) is not type(critic_model_config):
+        mismatches.append("matching critic architecture")
+    if saved_algorithm.share_param_critic != algorithm_config.share_param_critic:
+        mismatches.append("matching --share-critic-params setting")
+    if saved_experiment.share_policy_params != experiment_config.share_policy_params:
+        mismatches.append("matching --share-policy-params setting")
+    if mismatches:
+        raise ValueError(
+            "Checkpoint architecture does not match this run. Resume with "
+            + ", ".join(mismatches)
+            + ", or start a new run without --resume. Existing run was not modified."
+        )
+
+
 def main():
     args = parse_args()
 
@@ -203,6 +247,10 @@ def main():
         raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
     if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1 or args.stats_interval < 1:
         raise ValueError("minibatches, update-epochs, and max-iters must be positive")
+    if min(args.actor_hidden_size, args.critic_hidden_size, args.cpu_threads) < 1:
+        raise ValueError("Network sizes and cpu-threads must be positive")
+    if args.learning_rate <= 0 or min(args.clip_coefficient, args.entropy_coefficient, args.value_coefficient) < 0:
+        raise ValueError("Learning rate must be positive and PPO coefficients non-negative")
     if args.convergence_window < 2 or args.convergence_patience < 1 or args.min_episodes < 1:
         raise ValueError("convergence-window must be >= 2; patience and min-episodes must be positive")
     if args.convergence_tolerance <= 0 or args.target_catches < 0:
@@ -215,6 +263,7 @@ def main():
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    torch.set_num_threads(args.cpu_threads)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
@@ -239,12 +288,20 @@ def main():
         "spawn_radius": args.spawn_radius,
     })
 
-    algorithm_config = IppoConfig.get_from_yaml()
+    algorithm_config = LegacyAlignedIppoConfig(**vars(IppoConfig.get_from_yaml()))
     algorithm_config.lmbda = args.gae_lambda
     algorithm_config.share_param_critic = args.share_critic_params
+    algorithm_config.clip_epsilon = args.clip_coefficient
+    algorithm_config.entropy_coef = args.entropy_coefficient
+    algorithm_config.critic_coef = args.value_coefficient
 
     model_config = MlpConfig.get_from_yaml()
+    model_config.num_cells = [args.actor_hidden_size, args.actor_hidden_size]
+    if args.actor_distribution == "legacy":
+        model_config = LegacyActorConfig(**vars(model_config))
+        algorithm_config.scale_mapping = "exp"
     critic_model_config = MlpConfig.get_from_yaml()
+    critic_model_config.num_cells = [args.critic_hidden_size, args.critic_hidden_size]
 
     experiment_config = ExperimentConfig.get_from_yaml()
     experiment_config.train_device = args.device
@@ -252,6 +309,7 @@ def main():
     experiment_config.share_policy_params = args.share_policy_params
     experiment_config.gamma = args.gamma
     experiment_config.lr = args.learning_rate
+    experiment_config.adam_eps = 1e-5
     experiment_config.clip_grad_norm = True
     experiment_config.clip_grad_val = 0.5
     experiment_config.max_n_iters = args.max_iters
@@ -267,12 +325,15 @@ def main():
     experiment_config.evaluation_interval = 40_960
     experiment_config.loggers = []
     experiment_config.create_json = False
+    checkpoint_interval = args.checkpoint_interval
+    if checkpoint_interval is None:
+        checkpoint_interval = 10 * frames_per_batch
     experiment_config.checkpoint_interval = align_frame_interval(
-        args.checkpoint_interval, frames_per_batch
+        checkpoint_interval, frames_per_batch
     )
-    if experiment_config.checkpoint_interval != args.checkpoint_interval:
+    if experiment_config.checkpoint_interval != checkpoint_interval:
         print(
-            f"Aligning checkpoint interval from {args.checkpoint_interval:,} to "
+            f"Aligning checkpoint interval from {checkpoint_interval:,} to "
             f"{experiment_config.checkpoint_interval:,} frames "
             f"({frames_per_batch:,} frames per batch)."
         )
@@ -283,6 +344,9 @@ def main():
         save_folder, args.resume, args.resume_from
     )
     if resume_checkpoint is not None:
+        validate_resume_architecture(
+            resume_checkpoint, task.config, model_config, critic_model_config, algorithm_config, experiment_config
+        )
         save_folder = resume_checkpoint.parent.parent.parent
         experiment_config.restore_file = str(resume_checkpoint)
         print(f"Resuming IPPO from checkpoint: {resume_checkpoint}")
