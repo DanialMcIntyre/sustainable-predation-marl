@@ -31,7 +31,7 @@ from tensordict import TensorDictBase
 from main import DEFAULT_EPISODE_STEPS, Scenario
 from benchmarl_mappo import LegacyAlignedMappoConfig, LegacyCentralCriticConfig
 from train_mappo_benchmarl import align_frame_interval
-from benchmarl_stats import CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
+from benchmarl_stats import ApproachPenaltyCallback, CentralStateCallback, EpisodeStatsCallback
 from benchmarl_resume import (
     ResumeStateCallback,
     TrainingInterrupted,
@@ -246,6 +246,7 @@ class PredatorPreyTask(TaskClass):
             "lam": float(cfg.pop("lam", 0.05)),
             "alpha": float(cfg.pop("alpha", 0.3)),
             "p_ext": float(cfg.pop("p_ext", 20.0)),
+            "critical_catch_penalty": bool(cfg.pop("critical_catch_penalty", False)),
             "spawn_interval": int(cfg.pop("spawn_interval", 50)),
             "spawn_radius": float(cfg.pop("spawn_radius", 0.15)),
             "penalty_pretrain_frames": int(cfg.pop("penalty_pretrain_frames", 0)),
@@ -456,7 +457,8 @@ def parse_args():
     parser.add_argument("--entropy-coefficient", type=float, default=0.02)
     parser.add_argument("--value-coefficient", type=float, default=0.25)
     parser.add_argument("--cpu-threads", type=int, default=1)
-    parser.add_argument("--distance-shaping-coefficient", type=float, default=0.25)
+    parser.add_argument("--distance-shaping-coefficient", type=float, default=0.05,
+                        help="Penalty coefficient for decreasing distance to the nearest prey")
     parser.add_argument("--critic-state", choices=("full", "observations"), default="full")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
     parser.add_argument(
@@ -500,7 +502,7 @@ def parse_args():
     parser.add_argument("--prey-speed", type=float, default=1.3)
     parser.add_argument("--prey-radius", type=float, default=0.04)
     parser.add_argument("--prey-vision-radius", type=float, default=0.5)
-    parser.add_argument("--arena", type=float, default=1.5)
+    parser.add_argument("--arena", type=float, default=3.0)
 
     parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
     parser.add_argument("--n-min", type=int, default=2)
@@ -513,7 +515,7 @@ def parse_args():
         "--pretrain-frames",
         type=int,
         default=0,
-        help="Frames of catch-only pretraining before sustainability penalties; default: disabled.",
+        help="Frames before low-population and extinction penalties; the two-prey catch penalty remains active.",
     )
     parser.add_argument(
         "--penalty-ramp-frames",
@@ -610,6 +612,7 @@ def main():
         "lam": args.lam,
         "alpha": args.alpha,
         "p_ext": args.p_ext,
+        "critical_catch_penalty": True,
         "spawn_interval": args.spawn_interval,
         "spawn_radius": args.spawn_radius,
         "penalty_pretrain_frames": args.pretrain_frames,
@@ -685,9 +688,7 @@ def main():
     experiment_config.save_folder = str(save_folder)
 
     stats_callback = EpisodeStatsCallback("MAPPO-DIAL", interval=args.stats_interval)
-    shaping_callback = DistanceShapingCallback(
-        args.distance_shaping_coefficient, args.gamma, clamp_reward=False
-    )
+    shaping_callback = ApproachPenaltyCallback(args.distance_shaping_coefficient)
     state_callbacks = [CentralStateCallback()] if args.critic_state == "full" else []
     convergence_callback = DIALConvergenceCallback(
         stats_callback=stats_callback,
@@ -713,9 +714,11 @@ def main():
     training_started = time.perf_counter()
     print("Starting BenchMARL MAPPO with DIAL-style differentiable communication")
     print(f"  predators: {args.n_predators}; message size: {args.message_size}")
+    print(f"  arena: {2 * args.arena:g} x {2 * args.arena:g}; approach penalty coefficient: {args.distance_shaping_coefficient:g}")
+    print("  catching prey when two remain: -1 per catch")
     print(f"  prey threshold: {args.n_min}; extinction penalty: {args.p_ext}")
     print(
-        f"  reward schedule: {args.pretrain_frames:,} catch-only frames, "
+        f"  reward schedule: {args.pretrain_frames:,} frames before low-population and extinction penalties, "
         f"{args.penalty_ramp_frames:,} penalty-ramp frames"
     )
     print(
@@ -750,6 +753,9 @@ def main():
         "training_seconds": time.perf_counter() - training_started,
         "message_size": args.message_size,
         "message_gating": args.message_gating,
+        "arena_half_width": args.arena,
+        "critical_catch_penalty": True,
+        "approach_penalty_coefficient": args.distance_shaping_coefficient,
         "save_folder": str(save_folder.resolve()),
     })
     if interrupted:

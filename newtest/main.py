@@ -1,3 +1,4 @@
+import math
 import time
 import torch
 
@@ -43,8 +44,8 @@ class Scenario(BaseScenario):
         self.prey_vision_radius = kwargs.pop("prey_vision_radius", 0.5)
 
         # Arena
-        self.arena = kwargs.pop("arena", 1.5)            # half-width of the square arena
-        self.viewer_zoom = 1.3
+        self.arena = kwargs.pop("arena", 3.0)            # half-width of the square arena
+        self.viewer_zoom = math.sqrt(self.arena + 2 * self.predator_radius + 0.2)
 
         # Reward config
         self.reward_mode = kwargs.pop("reward_mode", "eq1")  # "eq1" or "eq2"
@@ -52,6 +53,7 @@ class Scenario(BaseScenario):
         self.lam = kwargs.pop("lam", 0.05)               # eq1 per-step penalty
         self.alpha = kwargs.pop("alpha", 0.3)            # eq2 catch-reward scale
         self.p_ext = kwargs.pop("p_ext", 20.0)           # extinction penalty
+        self.critical_catch_penalty = kwargs.pop("critical_catch_penalty", False)
         self.penalty_pretrain_frames = kwargs.pop("penalty_pretrain_frames", 0)
         self.penalty_ramp_frames = kwargs.pop("penalty_ramp_frames", 0)
 
@@ -223,6 +225,9 @@ class Scenario(BaseScenario):
             r = (1.0 - (1.0 - self.alpha) * penalty_scale * below) * self.step_catches
         else:
             raise ValueError(f"Unknown reward_mode {self.reward_mode}")
+        if self.critical_catch_penalty:
+            critical_catch = (n_alive + self.step_catches == 2) & (self.step_catches > 0)
+            r = torch.where(critical_catch, -self.step_catches, r)
         self.team_reward = r - self.p_ext * penalty_scale * self.extinct.float()
         # All environments in this VMAS batch advance one frame together.
         self.training_frames += self.batch_dim

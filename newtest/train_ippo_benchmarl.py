@@ -174,7 +174,7 @@ def parse_args():
     parser.add_argument("--prey-speed", type=float, default=1.3)
     parser.add_argument("--prey-radius", type=float, default=0.04)
     parser.add_argument("--prey-vision-radius", type=float, default=0.5)
-    parser.add_argument("--arena", type=float, default=1.5)
+    parser.add_argument("--arena", type=float, default=3.0)
 
     parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
     parser.add_argument("--n-min", type=int, default=0)

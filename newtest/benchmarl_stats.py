@@ -43,6 +43,23 @@ class DistanceShapingCallback(Callback):
         batch.set(("next", self.group, "reward"), shaped)
 
 
+class ApproachPenaltyCallback(Callback):
+    def __init__(self, coefficient: float, group: str = "predators"):
+        super().__init__()
+        self.coefficient = coefficient
+        self.group = group
+
+    def on_batch_collected(self, batch):
+        if not self.coefficient:
+            return
+        reward = batch.get(("next", self.group, "reward"))
+        current = batch.get((self.group, "info", "hunt_potential"))
+        following = batch.get(("next", self.group, "info", "hunt_potential"))
+        done = batch.get(("next", "done")).unsqueeze(-2).to(reward.dtype)
+        penalty = self.coefficient * (following - current).clamp_min(0) * (1 - done)
+        batch.set(("next", self.group, "reward"), reward - penalty)
+
+
 class EpisodeStatsCallback(Callback):
     def __init__(self, label: str, interval: int = 100, group: str = "predators"):
         super().__init__()

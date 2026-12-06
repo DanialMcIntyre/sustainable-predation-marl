@@ -5,9 +5,47 @@ import torch
 from tensordict import TensorDict
 from torchrl.data import Composite, Unbounded
 
-from benchmarl_stats import DistanceShapingCallback
-from main import penalty_scale_at_frame
+from benchmarl_stats import ApproachPenaltyCallback, DistanceShapingCallback
+from main import Scenario, penalty_scale_at_frame
 from train_mappo_dial import DIALModelConfig, _apply_message_gating
+from vmas import make_env
+
+
+class DialRewardTests(unittest.TestCase):
+    def capture(self, initial_prey, caught, critical_catch_penalty):
+        env = make_env(
+            scenario=Scenario(), num_envs=1, device="cpu", continuous_actions=True,
+            max_steps=10, init_prey=initial_prey, spawn_interval=0,
+            critical_catch_penalty=critical_catch_penalty,
+        )
+        env.reset()
+        scenario = env.scenario
+        for agent in env.agents:
+            agent.set_pos(torch.tensor([[1.0, 1.0]]), batch_index=None)
+        scenario.prey_pos[0, :initial_prey] = torch.tensor([-1.0, -1.0])
+        scenario.prey_pos[0, :caught] = torch.tensor([1.0, 1.0])
+        scenario.post_step()
+        return scenario.team_reward.item(), scenario.arena
+
+    def test_capture_penalty_uses_population_before_capture(self):
+        reward, arena = self.capture(2, 1, True)
+        self.assertAlmostEqual(reward, -1.0)
+        self.assertEqual(arena, 3.0)
+        self.assertAlmostEqual(self.capture(3, 1, True)[0], 1.0)
+        self.assertAlmostEqual(self.capture(2, 1, False)[0], 0.95, places=5)
+        self.assertAlmostEqual(self.capture(2, 2, True)[0], -22.0)
+
+    def test_approach_penalty_does_not_reward_retreat_or_terminal_reset(self):
+        batch = TensorDict({}, batch_size=[1, 3])
+        batch.set(("predators", "info", "hunt_potential"), torch.tensor([[[[-1.0]], [[-0.5]], [[-1.0]]]]))
+        batch.set(("next", "predators", "info", "hunt_potential"), torch.tensor([[[[-0.5]], [[-1.0]], [[0.0]]]]))
+        batch.set(("next", "predators", "reward"), torch.tensor([[[[0.0]], [[0.0]], [[-20.0]]]]))
+        batch.set(("next", "done"), torch.tensor([[[False], [False], [True]]]))
+        ApproachPenaltyCallback(0.05).on_batch_collected(batch)
+        torch.testing.assert_close(
+            batch.get(("next", "predators", "reward")),
+            torch.tensor([[[[-0.025]], [[0.0]], [[-20.0]]]]),
+        )
 
 
 class PenaltyScheduleTests(unittest.TestCase):
