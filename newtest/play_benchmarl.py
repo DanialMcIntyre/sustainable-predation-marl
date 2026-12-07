@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 
 from benchmarl.experiment import Experiment
 from main import SHOW_VISION_RANGES
+from playback_config import add_environment_options, playback_task_config, print_environment_overrides
 
 
 def _latest_checkpoint(algorithm: str, folder: Path | None = None) -> Path:
@@ -42,6 +44,7 @@ def _parse_args(algorithm: str):
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--frame-delay", type=float, default=0.05)
+    add_environment_options(parser)
     return parser.parse_args()
 
 
@@ -57,9 +60,16 @@ def run_playback(algorithm: str):
     training_module = importlib.import_module(f"train_{algorithm.lower()}_benchmarl")
     setattr(sys.modules["__main__"], "PredatorPreyTask", training_module.PredatorPreyTask)
 
-    experiment = Experiment.reload_from_file(str(checkpoint_path))
+    temporary_output = tempfile.TemporaryDirectory(prefix="benchmarl-playback-")
+    experiment = None
     env = None
     try:
+        experiment = Experiment.reload_from_file(
+            str(checkpoint_path), experiment_patch={"save_folder": temporary_output.name}
+        )
+        saved_config = experiment.task.config
+        experiment.task.config = playback_task_config(saved_config, args)
+        print_environment_overrides(saved_config, experiment.task.config)
         env_factory = experiment.task.get_env_fun(
             num_envs=1,
             continuous_actions=True,
@@ -114,6 +124,12 @@ def run_playback(algorithm: str):
                 )
             time.sleep(args.frame_delay)
     finally:
-        if env is not None:
-            env.close()
-        experiment.close()
+        try:
+            if env is not None:
+                env.close()
+        finally:
+            try:
+                if experiment is not None:
+                    experiment.close()
+            finally:
+                temporary_output.cleanup()

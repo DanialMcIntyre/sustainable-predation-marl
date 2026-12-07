@@ -1,9 +1,37 @@
+import argparse
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from play_benchmarl import _latest_checkpoint
+from playback_config import add_environment_options, playback_task_config
+
+
+class PlaybackConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.parser = argparse.ArgumentParser()
+        add_environment_options(self.parser)
+        self.saved = {"spawn_interval": 50, "prey_speed": 1.3, "max_prey": 10}
+
+    def test_overrides_preserve_original_and_unspecified_values(self):
+        args = self.parser.parse_args(["--spawn-interval", "100", "--prey-speed", "0.75"])
+        result = playback_task_config(self.saved, args)
+        self.assertEqual(result, {"spawn_interval": 100, "prey_speed": 0.75, "max_prey": 10})
+        self.assertEqual(self.saved["spawn_interval"], 50)
+        self.assertEqual(playback_task_config(self.saved, self.parser.parse_args([])), self.saved)
+
+    def test_zero_disables_spawning(self):
+        args = self.parser.parse_args(["--spawn-interval", "0"])
+        self.assertEqual(playback_task_config(self.saved, args)["spawn_interval"], 0)
+
+    def test_invalid_values_are_rejected(self):
+        for arguments in (["--spawn-interval", "-1"], ["--prey-speed", "nan"],
+                          ["--arena", "0"], ["--init-prey", "11"],
+                          ["--reward-mode", "invalid"], ["--reward-mode", "eq2", "--alpha", "1"]):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(ValueError):
+                    playback_task_config(self.saved, self.parser.parse_args(arguments))
 
 
 class CheckpointFolderTests(unittest.TestCase):

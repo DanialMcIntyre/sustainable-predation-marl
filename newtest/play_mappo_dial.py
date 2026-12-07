@@ -17,6 +17,7 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 
 from benchmarl.experiment import Experiment
 from main import SHOW_VISION_RANGES
+from playback_config import add_environment_options, playback_task_config, print_environment_overrides
 
 
 def _resolve_path(path: Path) -> Path:
@@ -54,6 +55,7 @@ def _parse_args():
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--frame-delay", type=float, default=0.05)
+    add_environment_options(parser)
     return parser.parse_args()
 
 
@@ -94,7 +96,8 @@ def main():
         )
 
         # Evaluate with the final reward, rather than restarting the training curriculum.
-        task_config = dict(experiment.task.config)
+        task_config = playback_task_config(experiment.task.config, args)
+        print_environment_overrides(experiment.task.config, task_config)
         task_config["penalty_pretrain_frames"] = 0
         task_config["penalty_ramp_frames"] = 0
         experiment.task.config = task_config

@@ -31,7 +31,7 @@ from tensordict import TensorDictBase
 from main import DEFAULT_EPISODE_STEPS, Scenario
 from benchmarl_mappo import LegacyAlignedMappoConfig, LegacyCentralCriticConfig
 from train_mappo_benchmarl import align_frame_interval
-from benchmarl_stats import ApproachPenaltyCallback, CentralStateCallback, EpisodeStatsCallback
+from benchmarl_stats import ApproachPenaltyCallback, CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
 from benchmarl_resume import (
     ResumeStateCallback,
     TrainingInterrupted,
@@ -444,8 +444,8 @@ for _checkpoint_class in (
     _checkpoint_class.__module__ = "train_mappo_dial"
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(greedy=False):
+    parser = argparse.ArgumentParser(description=("Train greedy catch-only MAPPO-DIAL." if greedy else __doc__))
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--update-epochs", type=int, default=4)
@@ -458,7 +458,8 @@ def parse_args():
     parser.add_argument("--value-coefficient", type=float, default=0.25)
     parser.add_argument("--cpu-threads", type=int, default=1)
     parser.add_argument("--distance-shaping-coefficient", type=float, default=0.05,
-                        help="Penalty coefficient for decreasing distance to the nearest prey")
+                    help=("MAPPO distance-shaping coefficient" if greedy else
+                        "Approach reward coefficient; the signal is negative at two or fewer prey"))
     parser.add_argument("--critic-state", choices=("full", "observations"), default="full")
     parser.add_argument("--max-steps", type=int, default=DEFAULT_EPISODE_STEPS)
     parser.add_argument(
@@ -482,7 +483,8 @@ def parse_args():
     parser.add_argument("--convergence-patience", type=int, default=8)
     parser.add_argument("--min-episodes", type=int, default=2000)
     parser.add_argument("--target-catches", type=float, default=5.0)
-    parser.add_argument("--max-extinction-rate", type=float, default=0.05)
+    if not greedy:
+        parser.add_argument("--max-extinction-rate", type=float, default=0.05)
     parser.add_argument("--message-size", type=int, default=16)
     parser.add_argument("--hidden-size", type=int, default=128)
     parser.add_argument("--actor-distribution", choices=("legacy", "benchmarl"), default="legacy")
@@ -502,34 +504,42 @@ def parse_args():
     parser.add_argument("--prey-speed", type=float, default=1.3)
     parser.add_argument("--prey-radius", type=float, default=0.04)
     parser.add_argument("--prey-vision-radius", type=float, default=0.5)
-    parser.add_argument("--arena", type=float, default=3.0)
+    parser.add_argument("--arena", type=float, default=1.5)
 
-    parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
-    parser.add_argument("--n-min", type=int, default=2)
-    parser.add_argument("--lam", type=float, default=0.05)
-    parser.add_argument("--alpha", type=float, default=0.3)
-    parser.add_argument("--p-ext", type=float, default=20.0)
+    if not greedy:
+        parser.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
+        parser.add_argument("--n-min", type=int, default=2)
+        parser.add_argument("--lam", type=float, default=0.05)
+        parser.add_argument("--alpha", type=float, default=0.3)
+        parser.add_argument("--p-ext", type=float, default=20.0)
     parser.add_argument("--spawn-interval", type=int, default=50)
     parser.add_argument("--spawn-radius", type=float, default=0.15)
-    parser.add_argument(
-        "--pretrain-frames",
-        type=int,
-        default=0,
-        help="Frames before low-population and extinction penalties; the two-prey catch penalty remains active.",
-    )
-    parser.add_argument(
-        "--penalty-ramp-frames",
-        type=int,
-        default=0,
-        help="Frames to linearly ramp penalties after pretraining; default: disabled.",
-    )
+    if not greedy:
+        parser.add_argument(
+            "--pretrain-frames",
+            type=int,
+            default=0,
+            help="Frames before low-population and extinction penalties; the two-prey catch penalty remains active.",
+        )
+        parser.add_argument(
+            "--penalty-ramp-frames",
+            type=int,
+            default=0,
+            help="Frames to linearly ramp penalties after pretraining; default: disabled.",
+        )
     parser.add_argument("--share-policy-params", action="store_true")
     parser.add_argument("--share-critic-params", action="store_true")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    if greedy:
+        parser.set_defaults(
+            save_folder="mappo_dial_greedy_runs", reward_mode="eq1", n_min=0,
+            lam=0.0, alpha=0.3, p_ext=0.0, distance_shaping_coefficient=0.25,
+            pretrain_frames=0, penalty_ramp_frames=0, max_extinction_rate=1.0,
+        )
     return parser.parse_args()
 
 
-def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, experiment):
+def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, experiment, greedy=False):
     with (checkpoint.parent.parent / "config.pkl").open("rb") as config_file:
         pickle.load(config_file)
         saved_task = pickle.load(config_file)
@@ -539,6 +549,9 @@ def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, ex
         saved_experiment = pickle.load(config_file)
         saved_critic = pickle.load(config_file)
     mismatches = []
+    saved_greedy = saved_task.get("reward_profile") == "greedy"
+    if saved_greedy != greedy:
+        raise ValueError("Checkpoint reward profile does not match this trainer; start a new run or use the matching trainer.")
     for key in ("n_predators", "max_prey"):
         if saved_task.get(key) != task.config[key]:
             mismatches.append(f"--{key.replace('_', '-')} {saved_task.get(key)}")
@@ -562,8 +575,10 @@ def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, ex
         )
 
 
-def main():
-    args = parse_args()
+def main(greedy=False):
+    args = parse_args(greedy=greedy)
+    if greedy and (args.reward_mode != "eq1" or args.n_min != 0 or args.lam != 0 or args.p_ext != 0 or args.pretrain_frames != 0 or args.penalty_ramp_frames != 0):
+        raise ValueError("Greedy DIAL requires eq1 with sustainability thresholds, penalties and schedules disabled.")
     if min(args.num_envs, args.rollout_steps, args.max_steps, args.max_iters,
            args.update_epochs, args.minibatches, args.message_size, args.hidden_size,
            args.stats_interval, args.cpu_threads) <= 0:
@@ -612,7 +627,8 @@ def main():
         "lam": args.lam,
         "alpha": args.alpha,
         "p_ext": args.p_ext,
-        "critical_catch_penalty": True,
+        "critical_catch_penalty": not greedy,
+        "reward_profile": "greedy" if greedy else "sustainable",
         "spawn_interval": args.spawn_interval,
         "spawn_radius": args.spawn_radius,
         "penalty_pretrain_frames": args.pretrain_frames,
@@ -680,7 +696,7 @@ def main():
     )
     if resume_checkpoint is not None:
         validate_resume_architecture(
-            resume_checkpoint, task, policy_config, critic_config, algorithm_config, experiment_config
+            resume_checkpoint, task, policy_config, critic_config, algorithm_config, experiment_config, greedy=greedy
         )
         save_folder = resume_checkpoint.parent.parent.parent
         experiment_config.restore_file = str(resume_checkpoint)
@@ -688,7 +704,10 @@ def main():
     experiment_config.save_folder = str(save_folder)
 
     stats_callback = EpisodeStatsCallback("MAPPO-DIAL", interval=args.stats_interval)
-    shaping_callback = ApproachPenaltyCallback(args.distance_shaping_coefficient)
+    shaping_callback = (
+        DistanceShapingCallback(args.distance_shaping_coefficient, args.gamma)
+        if greedy else ApproachPenaltyCallback(args.distance_shaping_coefficient)
+    )
     state_callbacks = [CentralStateCallback()] if args.critic_state == "full" else []
     convergence_callback = DIALConvergenceCallback(
         stats_callback=stats_callback,
@@ -714,13 +733,16 @@ def main():
     training_started = time.perf_counter()
     print("Starting BenchMARL MAPPO with DIAL-style differentiable communication")
     print(f"  predators: {args.n_predators}; message size: {args.message_size}")
-    print(f"  arena: {2 * args.arena:g} x {2 * args.arena:g}; approach penalty coefficient: {args.distance_shaping_coefficient:g}")
-    print("  catching prey when two remain: -1 per catch")
-    print(f"  prey threshold: {args.n_min}; extinction penalty: {args.p_ext}")
-    print(
-        f"  reward schedule: {args.pretrain_frames:,} frames before low-population and extinction penalties, "
-        f"{args.penalty_ramp_frames:,} penalty-ramp frames"
-    )
+    if greedy:
+        print(f"  reward: catch-only; MAPPO distance shaping coefficient: {args.distance_shaping_coefficient:g}")
+    else:
+        print(f"  arena: {2 * args.arena:g} x {2 * args.arena:g}; approach reward coefficient: {args.distance_shaping_coefficient:g} (negative at two or fewer prey)")
+        print("  catching prey when two remain: -1 per catch")
+        print(f"  prey threshold: {args.n_min}; extinction penalty: {args.p_ext}")
+        print(
+            f"  reward schedule: {args.pretrain_frames:,} frames before low-population and extinction penalties, "
+            f"{args.penalty_ramp_frames:,} penalty-ramp frames"
+        )
     print(
         f"  convergence: {args.convergence_window}-episode windows, "
         f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
@@ -754,8 +776,9 @@ def main():
         "message_size": args.message_size,
         "message_gating": args.message_gating,
         "arena_half_width": args.arena,
-        "critical_catch_penalty": True,
-        "approach_penalty_coefficient": args.distance_shaping_coefficient,
+        "critical_catch_penalty": not greedy,
+        "reward_profile": "greedy" if greedy else "sustainable",
+        "approach_reward_coefficient": args.distance_shaping_coefficient,
         "save_folder": str(save_folder.resolve()),
     })
     if interrupted:

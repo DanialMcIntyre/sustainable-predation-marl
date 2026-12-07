@@ -1,0 +1,49 @@
+{
+  "algorithm": "MAPPO-DIAL",
+  "converged": false,
+  "stop_reason": "interrupted; checkpoint saved",
+  "completed_episodes": 2336,
+  "stable_checks": 0,
+  "convergence": {
+    "window_episodes": 200,
+    "minimum_episodes": 2000,
+    "tolerance": 0.02,
+    "patience": 8,
+    "target_catches_per_episode": 5.0,
+    "maximum_extinction_rate": 0.05
+  },
+  "history": [
+    {
+      "episodes": 2000,
+      "mean_return": 0.12,
+      "mean_catches": 0.12,
+      "mean_population_ratio": 0.9245057165527376,
+      "extinction_rate": 0.0,
+      "max_normalized_change": 0.03499999999999999,
+      "performance_gate": false,
+      "stable_checks": 0,
+      "converged": false
+    },
+    {
+      "episodes": 2200,
+      "mean_return": 0.085,
+      "mean_catches": 0.085,
+      "mean_population_ratio": 0.9249051995849646,
+      "extinction_rate": 0.0,
+      "max_normalized_change": 0.039999999999999994,
+      "performance_gate": false,
+      "stable_checks": 0,
+      "converged": false
+    }
+  ],
+  "training_updates": 573,
+  "environment_frames": 2347008,
+  "training_seconds": 428.47947250003926,
+  "message_size": 16,
+  "message_gating": "none",
+  "arena_half_width": 3.0,
+  "critical_catch_penalty": true,
+  "approach_reward_coefficient": 0.05,
+  "save_folder": "/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/newtest/mappo_dial_slow_prey_test",
+  "interrupted": true
+}

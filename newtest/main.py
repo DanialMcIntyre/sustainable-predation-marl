@@ -44,7 +44,7 @@ class Scenario(BaseScenario):
         self.prey_vision_radius = kwargs.pop("prey_vision_radius", 0.5)
 
         # Arena
-        self.arena = kwargs.pop("arena", 3.0)            # half-width of the square arena
+        self.arena = kwargs.pop("arena", 1.5)            # half-width of the square arena
         self.viewer_zoom = math.sqrt(self.arena + 2 * self.predator_radius + 0.2)
 
         # Reward config

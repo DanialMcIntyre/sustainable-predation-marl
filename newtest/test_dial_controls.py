@@ -30,21 +30,22 @@ class DialRewardTests(unittest.TestCase):
     def test_capture_penalty_uses_population_before_capture(self):
         reward, arena = self.capture(2, 1, True)
         self.assertAlmostEqual(reward, -1.0)
-        self.assertEqual(arena, 3.0)
+        self.assertEqual(arena, 1.5)
         self.assertAlmostEqual(self.capture(3, 1, True)[0], 1.0)
         self.assertAlmostEqual(self.capture(2, 1, False)[0], 0.95, places=5)
         self.assertAlmostEqual(self.capture(2, 2, True)[0], -22.0)
 
-    def test_approach_penalty_does_not_reward_retreat_or_terminal_reset(self):
-        batch = TensorDict({}, batch_size=[1, 3])
-        batch.set(("predators", "info", "hunt_potential"), torch.tensor([[[[-1.0]], [[-0.5]], [[-1.0]]]]))
-        batch.set(("next", "predators", "info", "hunt_potential"), torch.tensor([[[[-0.5]], [[-1.0]], [[0.0]]]]))
-        batch.set(("next", "predators", "reward"), torch.tensor([[[[0.0]], [[0.0]], [[-20.0]]]]))
-        batch.set(("next", "done"), torch.tensor([[[False], [False], [True]]]))
+    def test_approach_reward_changes_sign_at_two_prey(self):
+        batch = TensorDict({}, batch_size=[1, 5])
+        batch.set(("predators", "info", "hunt_potential"), torch.tensor([[[[-1.0]], [[-1.0]], [[-1.0]], [[-0.5]], [[-1.0]]]]))
+        batch.set(("predators", "info", "n_alive"), torch.tensor([[[[3.0]], [[2.0]], [[1.0]], [[1.0]], [[1.0]]]]))
+        batch.set(("next", "predators", "info", "hunt_potential"), torch.tensor([[[[-0.5]], [[-0.5]], [[-0.5]], [[-1.0]], [[0.0]]]]))
+        batch.set(("next", "predators", "reward"), torch.tensor([[[[0.0]], [[0.0]], [[0.0]], [[0.0]], [[-20.0]]]]))
+        batch.set(("next", "done"), torch.tensor([[[False], [False], [False], [False], [True]]]))
         ApproachPenaltyCallback(0.05).on_batch_collected(batch)
         torch.testing.assert_close(
             batch.get(("next", "predators", "reward")),
-            torch.tensor([[[[-0.025]], [[0.0]], [[-20.0]]]]),
+            torch.tensor([[[[0.025]], [[-0.025]], [[-0.025]], [[0.0]], [[-20.0]]]]),
         )
 
 

@@ -28,7 +28,7 @@ from benchmarl.models.mlp import MlpConfig
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
 from benchmarl_mappo import LegacyActorConfig, LegacyAlignedMappoConfig, LegacyCentralCriticConfig
-from benchmarl_stats import CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
+from benchmarl_stats import ApproachPenaltyCallback, CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
 from benchmarl_convergence import EpisodeConvergenceCallback, TrainingConverged
 from benchmarl_resume import (
     ResumeStateCallback,
@@ -69,6 +69,9 @@ class PredatorPreyTask(TaskClass):
             "lam": float(cfg.pop("lam", 0.0)),
             "alpha": float(cfg.pop("alpha", 0.3)),
             "p_ext": float(cfg.pop("p_ext", 0.0)),
+            "critical_catch_penalty": bool(cfg.pop("critical_catch_penalty", False)),
+            "penalty_pretrain_frames": int(cfg.pop("penalty_pretrain_frames", 0)),
+            "penalty_ramp_frames": int(cfg.pop("penalty_ramp_frames", 0)),
             "spawn_interval": int(cfg.pop("spawn_interval", 50)),
             "spawn_radius": float(cfg.pop("spawn_radius", 0.15)),
             "show_vision_ranges": False,
@@ -137,8 +140,8 @@ class PredatorPreyTask(TaskClass):
         return "vmas"
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description=__doc__)
+def parse_args(sustainable=False):
+    p = argparse.ArgumentParser(description="Train sustainable MAPPO without DIAL." if sustainable else __doc__)
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=128)
     p.add_argument("--update-epochs", type=int, default=4)
@@ -184,7 +187,7 @@ def parse_args():
     p.add_argument("--prey-speed", type=float, default=1.3)
     p.add_argument("--prey-radius", type=float, default=0.04)
     p.add_argument("--prey-vision-radius", type=float, default=0.5)
-    p.add_argument("--arena", type=float, default=3.0)
+    p.add_argument("--arena", type=float, default=1.5)
 
     p.add_argument("--reward-mode", choices=("eq1", "eq2"), default="eq1")
     p.add_argument("--n-min", type=int, default=0)
@@ -193,6 +196,9 @@ def parse_args():
     p.add_argument("--p-ext", type=float, default=0.0)
     p.add_argument("--spawn-interval", type=int, default=50)
     p.add_argument("--spawn-radius", type=float, default=0.15)
+    if sustainable:
+        p.add_argument("--pretrain-frames", type=int, default=0)
+        p.add_argument("--penalty-ramp-frames", type=int, default=0)
 
     p.add_argument(
         "--share-policy-params",
@@ -205,6 +211,10 @@ def parse_args():
         help="Share critic parameters across predator value outputs.",
     )
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    if sustainable:
+        p.set_defaults(save_folder="mappo_sustain_runs", n_min=2, lam=0.05,
+                       p_ext=20.0, distance_shaping_coefficient=0.05,
+                       max_extinction_rate=0.05)
     return p.parse_args()
 
 
@@ -227,6 +237,8 @@ def validate_resume_architecture(checkpoint, task_config, model_config, critic_m
         saved_experiment = pickle.load(config_file)
         saved_critic_model = pickle.load(config_file)
     mismatches = []
+    if (saved_task.get("reward_profile") == "sustainable") != (task_config.get("reward_profile") == "sustainable"):
+        raise ValueError("Checkpoint reward profile does not match this trainer; use the matching trainer or start a new run.")
     for key in ("n_predators", "max_prey"):
         if saved_task.get(key) != task_config[key]:
             mismatches.append(f"--{key.replace('_', '-')} {saved_task.get(key)}")
@@ -252,8 +264,8 @@ def validate_resume_architecture(checkpoint, task_config, model_config, critic_m
         )
 
 
-def main():
-    args = parse_args()
+def main(sustainable=False):
+    args = parse_args(sustainable=sustainable)
 
     if args.num_envs < 1 or args.rollout_steps < 1 or args.max_steps < 1:
         raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
@@ -271,6 +283,8 @@ def main():
         raise ValueError("max-extinction-rate must be between 0 and 1")
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available.")
+    if sustainable and (args.pretrain_frames < 0 or args.penalty_ramp_frames < 0):
+        raise ValueError("pretrain-frames and penalty-ramp-frames must be non-negative")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -300,6 +314,13 @@ def main():
         "spawn_interval": args.spawn_interval,
         "spawn_radius": args.spawn_radius,
     }
+    if sustainable:
+        task_config.update({
+            "reward_profile": "sustainable",
+            "critical_catch_penalty": True,
+            "penalty_pretrain_frames": args.pretrain_frames,
+            "penalty_ramp_frames": args.penalty_ramp_frames,
+        })
     task = PredatorPreyTask(task_config)
 
     algorithm_config = LegacyAlignedMappoConfig(**vars(MappoConfig.get_from_yaml()))
@@ -369,7 +390,10 @@ def main():
     experiment_config.save_folder = str(save_folder)
 
     stats_callback = EpisodeStatsCallback("MAPPO", interval=args.stats_interval)
-    shaping_callback = DistanceShapingCallback(args.distance_shaping_coefficient, args.gamma)
+    shaping_callback = (
+        ApproachPenaltyCallback(args.distance_shaping_coefficient)
+        if sustainable else DistanceShapingCallback(args.distance_shaping_coefficient, args.gamma)
+    )
     state_callbacks = [CentralStateCallback()] if args.critic_state == "full" else []
     convergence_callback = EpisodeConvergenceCallback(
         stats_callback=stats_callback,
@@ -401,6 +425,8 @@ def main():
     print(f"  Policy parameter sharing: {args.share_policy_params}")
     print(f"  Critic input: {args.critic_state}")
     print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
+    if sustainable:
+        print(f"  Sustainability: critical catch penalty, threshold={args.n_min}, extinction penalty={args.p_ext}")
     print(
         f"  Convergence: {args.convergence_window}-episode windows, "
         f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
@@ -436,6 +462,11 @@ def main():
             "p_ext": args.p_ext,
             "spawn_interval": args.spawn_interval,
             "spawn_radius": args.spawn_radius,
+            "reward_profile": "sustainable" if sustainable else "greedy",
+            "distance_shaping_coefficient": args.distance_shaping_coefficient,
+            "critical_catch_penalty": sustainable,
+            "penalty_pretrain_frames": args.pretrain_frames if sustainable else 0,
+            "penalty_ramp_frames": args.penalty_ramp_frames if sustainable else 0,
         },
     })
     if interrupted:

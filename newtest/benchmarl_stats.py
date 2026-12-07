@@ -55,9 +55,11 @@ class ApproachPenaltyCallback(Callback):
         reward = batch.get(("next", self.group, "reward"))
         current = batch.get((self.group, "info", "hunt_potential"))
         following = batch.get(("next", self.group, "info", "hunt_potential"))
+        prey_count = batch.get((self.group, "info", "n_alive"))
         done = batch.get(("next", "done")).unsqueeze(-2).to(reward.dtype)
-        penalty = self.coefficient * (following - current).clamp_min(0) * (1 - done)
-        batch.set(("next", self.group, "reward"), reward - penalty)
+        approach = self.coefficient * (following - current).clamp_min(0) * (1 - done)
+        shaping = torch.where(prey_count <= 2, -approach, approach)
+        batch.set(("next", self.group, "reward"), reward + shaping)
 
 
 class EpisodeStatsCallback(Callback):
