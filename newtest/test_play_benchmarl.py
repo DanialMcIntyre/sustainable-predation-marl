@@ -1,11 +1,18 @@
 import argparse
 import os
+import pathlib
 import tempfile
 import unittest
 from pathlib import Path
+from pathlib import PurePosixPath
+from unittest.mock import patch
 
 from play_benchmarl import _latest_checkpoint
-from playback_config import add_environment_options, playback_task_config
+from playback_config import (
+    add_environment_options,
+    load_experiment_checkpoint,
+    playback_task_config,
+)
 
 
 class PlaybackConfigTests(unittest.TestCase):
@@ -50,6 +57,27 @@ class CheckpointFolderTests(unittest.TestCase):
             for folder in (root, run, checkpoints):
                 with self.subTest(folder=folder):
                     self.assertEqual(_latest_checkpoint("MAPPO", folder), newer.resolve())
+
+    def test_posix_path_compatibility_is_limited_to_checkpoint_loading(self):
+        original_posix_path = pathlib.PosixPath
+
+        def verify_path_mapping(*args, **kwargs):
+            self.assertIs(pathlib.PosixPath, PurePosixPath)
+            return "loaded"
+
+        with patch(
+            "benchmarl.experiment.Experiment.reload_from_file",
+            side_effect=verify_path_mapping,
+        ) as reload_from_file:
+            result = load_experiment_checkpoint(
+                Path("checkpoint.pt"), {"save_folder": "temporary"}
+            )
+
+        self.assertEqual(result, "loaded")
+        self.assertIs(pathlib.PosixPath, original_posix_path)
+        reload_from_file.assert_called_once_with(
+            "checkpoint.pt", experiment_patch={"save_folder": "temporary"}
+        )
 
     def test_missing_and_empty_folders_report_error(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,4 +1,16 @@
 import math
+from pathlib import PurePosixPath
+from unittest.mock import patch
+
+
+def load_experiment_checkpoint(checkpoint_path, experiment_patch):
+    from benchmarl.experiment import Experiment
+
+    with patch("pathlib.PosixPath", PurePosixPath):
+        return Experiment.reload_from_file(
+            str(checkpoint_path),
+            experiment_patch=experiment_patch,
+        )
 
 
 def add_environment_options(parser):

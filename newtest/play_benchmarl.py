@@ -11,9 +11,13 @@ import torch
 from tensordict import TensorDict
 from torchrl.envs.utils import ExplorationType, set_exploration_type
 
-from benchmarl.experiment import Experiment
 from main import SHOW_VISION_RANGES
-from playback_config import add_environment_options, playback_task_config, print_environment_overrides
+from playback_config import (
+    add_environment_options,
+    load_experiment_checkpoint,
+    playback_task_config,
+    print_environment_overrides,
+)
 
 
 def _latest_checkpoint(algorithm: str, folder: Path | None = None) -> Path:
@@ -64,8 +68,8 @@ def run_playback(algorithm: str):
     experiment = None
     env = None
     try:
-        experiment = Experiment.reload_from_file(
-            str(checkpoint_path), experiment_patch={"save_folder": temporary_output.name}
+        experiment = load_experiment_checkpoint(
+            checkpoint_path, {"save_folder": temporary_output.name}
         )
         saved_config = experiment.task.config
         experiment.task.config = playback_task_config(saved_config, args)
