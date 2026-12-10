@@ -7,7 +7,7 @@ from torchrl.data import Composite, Unbounded
 
 from benchmarl_stats import ApproachPenaltyCallback, DistanceShapingCallback
 from main import Scenario, penalty_scale_at_frame
-from train_mappo_dial import DIALModelConfig, _apply_message_gating
+from train_mappo_dial_sustain import DIALModelConfig, _apply_message_gating
 from vmas import make_env
 
 

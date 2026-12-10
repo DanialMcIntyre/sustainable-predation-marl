@@ -14,6 +14,8 @@ import argparse
 import json
 import pickle
 import random
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -22,22 +24,144 @@ from torchrl.data import Composite, Unbounded
 from torchrl.envs import VmasEnv
 
 from benchmarl.algorithms import MappoConfig
+from benchmarl.algorithms.mappo import Mappo
 from benchmarl.environments import TaskClass
-from benchmarl.experiment import Experiment, ExperimentConfig
-from benchmarl.models.mlp import MlpConfig
+from benchmarl.experiment import ExperimentConfig
+from benchmarl.models.mlp import Mlp, MlpConfig
+from torchrl.modules import MLP, MultiAgentMLP
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
-from benchmarl_mappo import LegacyActorConfig, LegacyAlignedMappoConfig, LegacyCentralCriticConfig
 from benchmarl_stats import ApproachPenaltyCallback, CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
 from benchmarl_convergence import EpisodeConvergenceCallback, TrainingConverged
 from benchmarl_resume import (
+    DatedExperiment,
     ResumeStateCallback,
     TrainingInterrupted,
     register_existing_checkpoints,
     resolve_resume_checkpoint,
 )
 
+# Aligned MAPPO class for normalizing advantages and handling terminated flags
+class AlignedMappo(Mappo):
+    def process_batch(self, group, batch):
+        done = batch.get(("next", "done"), None)
+        if done is not None:
+            batch.set(
+                ("next", group, "terminated"),
+                done.unsqueeze(-1).expand(*batch.get(group).shape, 1),
+            )
+        batch = super().process_batch(group, batch)
+        key = (group, "advantage")
+        advantage = batch.get(key)
+        dimensions = tuple(range(advantage.ndim - 2))
+        mean = advantage.mean(dim=dimensions, keepdim=True)
+        std = advantage.std(dim=dimensions, unbiased=False, keepdim=True)
+        batch.set(key, (advantage - mean) / (std + 1e-8))
+        return batch
 
+
+# Aligned MAPPO configuration class for normalizing advantages and handling terminated flags
+@dataclass
+class AlignedMappoConfig(MappoConfig):
+    @staticmethod
+    def associated_class():
+        return AlignedMappo
+
+# Central critic network for the MAPPO algorithm
+class CentralCritic(Mlp):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.mlp = MLP(
+            in_features=self.input_features,
+            out_features=self.n_agents,
+            device=self.device,
+            num_cells=kwargs["num_cells"],
+            layer_class=kwargs["layer_class"],
+            activation_class=kwargs["activation_class"],
+            activation_kwargs=kwargs["activation_kwargs"],
+            norm_class=kwargs["norm_class"],
+            norm_kwargs=kwargs["norm_kwargs"],
+        )
+
+    def _forward(self, tensordict):
+        inputs = torch.cat(
+            [torch.flatten(tensordict.get(key), start_dim=-self.num_feature_dims) for key in self.in_keys],
+            dim=-1,
+        )
+        tensordict.set(self.out_key, self.mlp(inputs).unsqueeze(-1))
+        return tensordict
+
+
+# Configuration class for the central critic network
+@dataclass
+class CentralCriticConfig(MlpConfig):
+    @staticmethod
+    def associated_class():
+        return CentralCritic
+
+# Actor network for the MAPPO algorithm
+class Actor(Mlp):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        action_size = self.output_features // 2
+        self.mlp = MultiAgentMLP(
+            n_agent_inputs=self.input_features,
+            n_agent_outputs=action_size,
+            n_agents=self.n_agents,
+            centralised=False,
+            share_params=self.share_params,
+            device=self.device,
+            num_cells=kwargs["num_cells"],
+            layer_class=kwargs["layer_class"],
+            activation_class=kwargs["activation_class"],
+            activation_kwargs=kwargs["activation_kwargs"],
+            norm_class=kwargs["norm_class"],
+            norm_kwargs=kwargs["norm_kwargs"],
+        )
+        self.log_standard_deviation = torch.nn.Parameter(
+            torch.zeros(1 if self.share_params else self.n_agents, action_size, device=self.device)
+        )
+
+    def _forward(self, tensordict):
+        inputs = torch.cat(
+            [torch.flatten(tensordict.get(key), start_dim=-self.num_feature_dims) for key in self.in_keys],
+            dim=-1,
+        )
+        mean = self.mlp(inputs)
+        log_std = self.log_standard_deviation.expand_as(mean)
+        tensordict.set(self.out_key, torch.cat((mean, log_std), dim=-1))
+        return tensordict
+
+
+# Configuration class for the actor network
+@dataclass
+class ActorConfig(MlpConfig):
+    @staticmethod
+    def associated_class():
+        return Actor
+
+
+for _checkpoint_class in (
+    AlignedMappo,
+    AlignedMappoConfig,
+    CentralCritic,
+    CentralCriticConfig,
+    Actor,
+    ActorConfig,
+):
+    _checkpoint_class.__module__ = "train_mappo_benchmarl"
+sys.modules.setdefault("benchmarl_mappo", sys.modules[__name__])
+sys.modules.setdefault("train_mappo_benchmarl", sys.modules[__name__])
+
+# Custom task class for the predator-prey environment within the VMAS framework
+def __getattr__(name):
+    if name.startswith("Legacy"):
+        replacement = globals().get(name[len("Legacy"):])
+        if replacement is not None:
+            return replacement
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+# BenchMARL task class for the predator-prey scenario
 class PredatorPreyTask(TaskClass):
     """BenchMARL adapter for the user's custom VMAS predator-prey scenario."""
 
@@ -139,7 +263,7 @@ class PredatorPreyTask(TaskClass):
         # BenchMARL's task class uses the VMAS environment family.
         return "vmas"
 
-
+# Define training parameters
 def parse_args(sustainable=False):
     p = argparse.ArgumentParser(description="Train sustainable MAPPO without DIAL." if sustainable else __doc__)
     p.add_argument("--num-envs", type=int, default=32)
@@ -217,7 +341,7 @@ def parse_args(sustainable=False):
                        max_extinction_rate=0.05)
     return p.parse_args()
 
-
+# Align the checkpoint interval to the nearest multiple of frames per batch
 def align_frame_interval(interval, frames_per_batch):
     if interval < 0:
         raise ValueError("checkpoint-interval must be non-negative")
@@ -225,7 +349,7 @@ def align_frame_interval(interval, frames_per_batch):
         return 0
     return ((interval + frames_per_batch - 1) // frames_per_batch) * frames_per_batch
 
-
+# Validate the architecture of a resumed checkpoint against the current configuration
 def validate_resume_architecture(checkpoint, task_config, model_config, critic_model_config, algorithm_config, experiment_config):
     config_path = checkpoint.parent.parent / "config.pkl"
     with config_path.open("rb") as config_file:
@@ -248,7 +372,7 @@ def validate_resume_architecture(checkpoint, task_config, model_config, critic_m
     if list(saved_model.num_cells) != list(model_config.num_cells):
         mismatches.append(f"--actor-hidden-size {saved_model.num_cells[0]}")
     if type(saved_model) is not type(model_config):
-        distribution = "legacy" if isinstance(saved_model, LegacyActorConfig) else "benchmarl"
+        distribution = "legacy" if isinstance(saved_model, ActorConfig) else "benchmarl"
         mismatches.append(f"--actor-distribution {distribution}")
     if type(saved_critic_model) is not type(critic_model_config) and saved_critic_state == task_config["critic_state"]:
         mismatches.append("matching critic architecture")
@@ -263,10 +387,8 @@ def validate_resume_architecture(checkpoint, task_config, model_config, critic_m
             + ", or start a new run without --resume. Existing run was not modified."
         )
 
-
-def main(sustainable=False):
-    args = parse_args(sustainable=sustainable)
-
+# Validate the command-line arguments for the training run
+def validate_args(args, sustainable):
     if args.num_envs < 1 or args.rollout_steps < 1 or args.max_steps < 1:
         raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
     if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1 or args.stats_interval < 1:
@@ -286,14 +408,18 @@ def main(sustainable=False):
     if sustainable and (args.pretrain_frames < 0 or args.penalty_ramp_frames < 0):
         raise ValueError("pretrain-frames and penalty-ramp-frames must be non-negative")
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.set_num_threads(args.cpu_threads)
+# Seed the training environment for reproducibility
+def seed_training(seed, cpu_threads):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.set_num_threads(cpu_threads)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
+        torch.cuda.manual_seed_all(seed)
 
-    task_config = {
+# Build the task configuration dictionary for the predator-prey environment
+def build_task_config(args, sustainable):
+    config = {
         "max_steps": args.max_steps,
         "critic_state": args.critic_state,
         "n_predators": args.n_predators,
@@ -315,15 +441,17 @@ def main(sustainable=False):
         "spawn_radius": args.spawn_radius,
     }
     if sustainable:
-        task_config.update({
+        config.update({
             "reward_profile": "sustainable",
             "critical_catch_penalty": True,
             "penalty_pretrain_frames": args.pretrain_frames,
             "penalty_ramp_frames": args.penalty_ramp_frames,
         })
-    task = PredatorPreyTask(task_config)
+    return config
 
-    algorithm_config = LegacyAlignedMappoConfig(**vars(MappoConfig.get_from_yaml()))
+# Build the algorithm and model configurations for MAPPO training
+def build_algorithm_and_models(args):
+    algorithm_config = AlignedMappoConfig(**vars(MappoConfig.get_from_yaml()))
     algorithm_config.lmbda = args.gae_lambda
     algorithm_config.share_param_critic = args.share_critic_params
     algorithm_config.clip_epsilon = args.clip_coefficient
@@ -333,66 +461,79 @@ def main(sustainable=False):
     model_config = MlpConfig.get_from_yaml()
     model_config.num_cells = [args.actor_hidden_size, args.actor_hidden_size]
     if args.actor_distribution == "legacy":
-        model_config = LegacyActorConfig(**vars(model_config))
+        model_config = ActorConfig(**vars(model_config))
         algorithm_config.scale_mapping = "exp"
+
     critic_model_config = MlpConfig.get_from_yaml()
     if args.critic_state == "full" and not args.share_critic_params:
-        critic_model_config = LegacyCentralCriticConfig(**vars(critic_model_config))
+        critic_model_config = CentralCriticConfig(**vars(critic_model_config))
+    return algorithm_config, model_config, critic_model_config
 
-    experiment_config = ExperimentConfig.get_from_yaml()
-    experiment_config.train_device = args.device
-    experiment_config.sampling_device = args.device
-    experiment_config.share_policy_params = args.share_policy_params
-    experiment_config.gamma = args.gamma
-    experiment_config.lr = args.learning_rate
-    experiment_config.adam_eps = 1e-5
-    experiment_config.clip_grad_norm = True
-    experiment_config.clip_grad_val = 0.5
-    experiment_config.max_n_iters = args.max_iters
-    experiment_config.max_n_frames = None
+# Build the experiment configuration for MAPPO training
+def build_experiment_config(args):
+    config = ExperimentConfig.get_from_yaml()
     frames_per_batch = args.num_envs * args.rollout_steps
-    experiment_config.on_policy_collected_frames_per_batch = frames_per_batch
-    experiment_config.on_policy_n_envs_per_worker = args.num_envs
-    experiment_config.on_policy_n_minibatch_iters = args.update_epochs
-    experiment_config.on_policy_minibatch_size = max(
-        1, (args.num_envs * args.rollout_steps + args.minibatches - 1)
-        // args.minibatches
+    config.train_device = args.device
+    config.sampling_device = args.device
+    config.share_policy_params = args.share_policy_params
+    config.gamma = args.gamma
+    config.lr = args.learning_rate
+    config.adam_eps = 1e-5
+    config.clip_grad_norm = True
+    config.clip_grad_val = 0.5
+    config.max_n_iters = args.max_iters
+    config.max_n_frames = None
+    config.on_policy_collected_frames_per_batch = frames_per_batch
+    config.on_policy_n_envs_per_worker = args.num_envs
+    config.on_policy_n_minibatch_iters = args.update_epochs
+    config.on_policy_minibatch_size = max(
+        1, (frames_per_batch + args.minibatches - 1) // args.minibatches
     )
-    experiment_config.evaluation = False
-    experiment_config.evaluation_interval = 40_960
-    experiment_config.loggers = []
-    experiment_config.create_json = False
+    config.evaluation = False
+    config.evaluation_interval = 40_960
+    config.loggers = []
+    config.create_json = False
+
     checkpoint_interval = args.checkpoint_interval
     if checkpoint_interval is None:
         checkpoint_interval = 50 * frames_per_batch
-    experiment_config.checkpoint_interval = align_frame_interval(
-        checkpoint_interval, frames_per_batch
-    )
-    if experiment_config.checkpoint_interval != checkpoint_interval:
+    config.checkpoint_interval = align_frame_interval(checkpoint_interval, frames_per_batch)
+    if config.checkpoint_interval != checkpoint_interval:
         print(
             f"Aligning checkpoint interval from {checkpoint_interval:,} to "
-            f"{experiment_config.checkpoint_interval:,} frames "
+            f"{config.checkpoint_interval:,} frames "
             f"({frames_per_batch:,} frames per batch)."
         )
-    experiment_config.checkpoint_at_end = True
+    config.checkpoint_at_end = True
+    return config, frames_per_batch
+
+# Prepare the resume state for continuing training from a checkpoint
+def prepare_resume(args, task_config, model_config, critic_model_config, algorithm_config, experiment_config):
     save_folder = Path(args.save_folder)
     save_folder.mkdir(parents=True, exist_ok=True)
-    resume_checkpoint = resolve_resume_checkpoint(
-        save_folder, args.resume, args.resume_from
-    )
-    if resume_checkpoint is not None:
+    checkpoint = resolve_resume_checkpoint(save_folder, args.resume, args.resume_from)
+    if checkpoint is not None:
         validate_resume_architecture(
-            resume_checkpoint, task_config, model_config, critic_model_config, algorithm_config, experiment_config
+            checkpoint,
+            task_config,
+            model_config,
+            critic_model_config,
+            algorithm_config,
+            experiment_config,
         )
-        save_folder = resume_checkpoint.parent.parent.parent
-        experiment_config.restore_file = str(resume_checkpoint)
-        print(f"Resuming MAPPO from checkpoint: {resume_checkpoint}")
+        save_folder = checkpoint.parent.parent.parent
+        experiment_config.restore_file = str(checkpoint)
+        print(f"Resuming MAPPO from checkpoint: {checkpoint}")
     experiment_config.save_folder = str(save_folder)
+    return checkpoint
 
+# Build the callback functions for monitoring training progress and convergence
+def build_callbacks(args, sustainable):
     stats_callback = EpisodeStatsCallback("MAPPO", interval=args.stats_interval)
     shaping_callback = (
         ApproachPenaltyCallback(args.distance_shaping_coefficient)
-        if sustainable else DistanceShapingCallback(args.distance_shaping_coefficient, args.gamma)
+        if sustainable
+        else DistanceShapingCallback(args.distance_shaping_coefficient, args.gamma)
     )
     state_callbacks = [CentralStateCallback()] if args.critic_state == "full" else []
     convergence_callback = EpisodeConvergenceCallback(
@@ -406,34 +547,14 @@ def main(sustainable=False):
         max_extinction_rate=args.max_extinction_rate,
     )
     resume_callback = ResumeStateCallback(stats_callback, convergence_callback)
-    experiment = Experiment(
-        task=task,
-        algorithm_config=algorithm_config,
-        model_config=model_config,
-        critic_model_config=critic_model_config,
-        seed=args.seed,
-        config=experiment_config,
-        callbacks=[stats_callback, shaping_callback, *state_callbacks, convergence_callback, resume_callback],
-    )
-    if resume_checkpoint is not None:
-        register_existing_checkpoints(experiment, resume_checkpoint)
+    callbacks = [stats_callback, shaping_callback, *state_callbacks, convergence_callback, resume_callback]
+    return stats_callback, convergence_callback, resume_callback, callbacks
 
-    print("Starting BenchMARL MAPPO on custom predator-prey VMAS scenario")
-    print(f"  Device: {args.device}")
-    print(f"  Environments: {args.num_envs}")
-    print(f"  Frames per batch: {args.num_envs * args.rollout_steps}")
-    print(f"  Policy parameter sharing: {args.share_policy_params}")
-    print(f"  Critic input: {args.critic_state}")
-    print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
-    if sustainable:
-        print(f"  Sustainability: critical catch penalty, threshold={args.n_min}, extinction penalty={args.p_ext}")
-    print(
-        f"  Convergence: {args.convergence_window}-episode windows, "
-        f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
-    )
+# Run the experiment and handle convergence or interruption events
+def run_experiment(experiment, resume_callback):
+    previous_handlers = resume_callback.install_signal_handlers()
     converged = False
     interrupted = False
-    previous_signal_handlers = resume_callback.install_signal_handlers()
     try:
         experiment.run()
     except TrainingConverged:
@@ -441,11 +562,11 @@ def main(sustainable=False):
     except TrainingInterrupted:
         interrupted = True
     finally:
-        resume_callback.restore_signal_handlers(previous_signal_handlers)
+        resume_callback.restore_signal_handlers(previous_handlers)
+    return converged, interrupted
 
-    if converged or interrupted:
-        stats_callback._record_stats(experiment.n_iters_performed)
-        stats_callback.write_artifacts()
+# Save the training summary to a JSON file, including convergence and interruption status
+def save_training_summary(args, experiment, convergence_callback, converged, interrupted, sustainable):
     summary = convergence_callback.summary(
         safety_limit_reached=not converged
         and experiment.n_iters_performed >= args.max_iters
@@ -475,7 +596,65 @@ def main(sustainable=False):
     summary_path = Path(experiment.folder_name) / "training_summary.json"
     with summary_path.open("w", encoding="utf-8") as summary_file:
         json.dump(summary, summary_file, indent=2)
-    print(f"[convergence][MAPPO] {summary['stop_reason']}; summary: {summary_path}")
+    print(f"[convergence][MAPPO] {summary.get('stop_reason', 'completed')}; summary: {summary_path}")
+
+# Main entry point for running the MAPPO training experiment
+def main(sustainable=False):
+    args = parse_args(sustainable=sustainable)
+    validate_args(args, sustainable)
+    seed_training(args.seed, args.cpu_threads)
+
+    task_config = build_task_config(args, sustainable)
+    task = PredatorPreyTask(task_config)
+    algorithm_config, model_config, critic_model_config = build_algorithm_and_models(args)
+    experiment_config, frames_per_batch = build_experiment_config(args)
+    resume_checkpoint = prepare_resume(
+        args,
+        task_config,
+        model_config,
+        critic_model_config,
+        algorithm_config,
+        experiment_config,
+    )
+    stats_callback, convergence_callback, resume_callback, callbacks = build_callbacks(
+        args, sustainable
+    )
+    run_label = "mappo_sustain" if sustainable else "mappo"
+    experiment = DatedExperiment(
+        task=task,
+        algorithm_config=algorithm_config,
+        model_config=model_config,
+        critic_model_config=critic_model_config,
+        seed=args.seed,
+        config=experiment_config,
+        callbacks=callbacks,
+        run_label=run_label,
+    )
+    if resume_checkpoint is not None:
+        register_existing_checkpoints(experiment, resume_checkpoint)
+
+    print("Starting BenchMARL MAPPO on custom predator-prey VMAS scenario")
+    print(f"  Device: {args.device}")
+    print(f"  Environments: {args.num_envs}")
+    print(f"  Frames per batch: {args.num_envs * args.rollout_steps}")
+    print(f"  Policy parameter sharing: {args.share_policy_params}")
+    print(f"  Critic input: {args.critic_state}")
+    print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
+    if sustainable:
+        print(f"  Sustainable training enabled")
+        print(f"  Sustainability: critical catch penalty, threshold={args.n_min}, extinction penalty={args.p_ext}")
+    print(
+        f"  Convergence: {args.convergence_window}-episode windows, "
+        f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
+    )
+    converged, interrupted = run_experiment(experiment, resume_callback)
+
+    if converged or interrupted:
+        stats_callback._record_stats(experiment.n_iters_performed)
+        stats_callback.write_artifacts()
+    save_training_summary(
+        args, experiment, convergence_callback, converged, interrupted, sustainable
+    )
 
 
 if __name__ == "__main__":

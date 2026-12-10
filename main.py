@@ -1,3 +1,4 @@
+import math
 import time
 import torch
 
@@ -8,6 +9,17 @@ from vmas.simulator.utils import Color
 
 DEFAULT_EPISODE_STEPS = 1000
 SHOW_VISION_RANGES = True
+
+
+def penalty_scale_at_frame(frame: int, pretrain_frames: int, ramp_frames: int) -> float:
+    """Return the sustainability-penalty multiplier for a training frame."""
+    if pretrain_frames == 0 and ramp_frames == 0:
+        return 1.0
+    if frame <= pretrain_frames:
+        return 0.0
+    if ramp_frames == 0:
+        return 1.0
+    return min(1.0, (frame - pretrain_frames) / ramp_frames)
 
 
 class Scenario(BaseScenario):
@@ -33,7 +45,7 @@ class Scenario(BaseScenario):
 
         # Arena
         self.arena = kwargs.pop("arena", 1.5)            # half-width of the square arena
-        self.viewer_zoom = 1.3
+        self.viewer_zoom = math.sqrt(self.arena + 2 * self.predator_radius + 0.2)
 
         # Reward config
         self.reward_mode = kwargs.pop("reward_mode", "eq1")  # "eq1" or "eq2"
@@ -41,6 +53,9 @@ class Scenario(BaseScenario):
         self.lam = kwargs.pop("lam", 0.05)               # eq1 per-step penalty
         self.alpha = kwargs.pop("alpha", 0.3)            # eq2 catch-reward scale
         self.p_ext = kwargs.pop("p_ext", 20.0)           # extinction penalty
+        self.critical_catch_penalty = kwargs.pop("critical_catch_penalty", False)
+        self.penalty_pretrain_frames = kwargs.pop("penalty_pretrain_frames", 0)
+        self.penalty_ramp_frames = kwargs.pop("penalty_ramp_frames", 0)
 
         if self.max_prey <= 0 or not 0 <= self.init_prey <= self.max_prey:
             raise ValueError("init_prey must be between 0 and max_prey, and max_prey must be positive")
@@ -52,6 +67,8 @@ class Scenario(BaseScenario):
             raise ValueError("n_min must be between 0 and max_prey")
         if self.lam < 0 or self.p_ext < 0:
             raise ValueError("Reward penalties must be non-negative")
+        if self.penalty_pretrain_frames < 0 or self.penalty_ramp_frames < 0:
+            raise ValueError("Penalty schedule frame counts must be non-negative")
         if self.reward_mode not in {"eq1", "eq2"}:
             raise ValueError(f"Unknown reward_mode {self.reward_mode}")
         if self.reward_mode == "eq2" and not 0 < self.alpha < 1:
@@ -60,6 +77,7 @@ class Scenario(BaseScenario):
         self.batch_dim = batch_dim
         self.device = device
         self.dt = 0.1
+        self.training_frames = 0
 
         world = World(
             batch_dim,
@@ -175,6 +193,13 @@ class Scenario(BaseScenario):
     def post_step(self):
         """Detect captures, remove prey, compute the shared team reward."""
         pred_pos = torch.stack([a.state.pos for a in self.world.agents], dim=1)  # [B, n, 2]
+        for agent in self.world.agents:
+            if not torch.isfinite(agent.state.pos).all():
+                raise RuntimeError(f"Invalid position: {agent.name}")
+
+            if not torch.isfinite(agent.state.vel).all():
+                raise RuntimeError(f"Invalid velocity: {agent.name}")
+        
         d = torch.cdist(pred_pos, self.prey_pos)                                 # [B, n, P]
         hit = (d < (self.predator_radius + self.prey_radius)) & self.alive.unsqueeze(1)
 
@@ -188,14 +213,24 @@ class Scenario(BaseScenario):
         n_alive = self.alive.sum(dim=1).float()
         below = (n_alive < self.n_min).float()
         self.extinct = n_alive == 0
+        penalty_scale = penalty_scale_at_frame(
+            self.training_frames,
+            self.penalty_pretrain_frames,
+            self.penalty_ramp_frames,
+        )
 
         if self.reward_mode == "eq1":
-            r = self.step_catches - self.lam * below
+            r = self.step_catches - self.lam * penalty_scale * below
         elif self.reward_mode == "eq2":
-            r = (1.0 - (1.0 - self.alpha) * below) * self.step_catches
+            r = (1.0 - (1.0 - self.alpha) * penalty_scale * below) * self.step_catches
         else:
             raise ValueError(f"Unknown reward_mode {self.reward_mode}")
-        self.team_reward = r - self.p_ext * self.extinct.float()
+        if self.critical_catch_penalty:
+            critical_catch = (n_alive + self.step_catches == 2) & (self.step_catches > 0)
+            r = torch.where(critical_catch, -self.step_catches, r)
+        self.team_reward = r - self.p_ext * penalty_scale * self.extinct.float()
+        # All environments in this VMAS batch advance one frame together.
+        self.training_frames += self.batch_dim
 
     # Prey logic
     def _move_prey(self):
@@ -260,7 +295,16 @@ class Scenario(BaseScenario):
         prey_obs = torch.cat([rel_pos * vis, rel_vel * vis, vis], dim=-1).reshape(self.batch_dim, -1)
 
         pop = (self.alive.sum(dim=1, keepdim=True).float() / self.max_prey)
-        return torch.cat(own + mates + [prey_obs, pop], dim=-1)
+        obs = torch.cat(own + mates + [prey_obs, pop], dim=-1)
+
+        if not torch.isfinite(obs).all():
+            bad = ~torch.isfinite(obs)
+            raise RuntimeError(
+                f"NaN/Inf in observation for {agent.name}: "
+                f"{obs[bad]}"
+            )
+
+        return obs
 
     def reward(self, agent: Agent):
         # Shared team reward, computed once in post_step()
@@ -272,12 +316,34 @@ class Scenario(BaseScenario):
 
     def info(self, agent: Agent):
         n_alive = self.alive.sum(dim=1).float()
+        predator_positions = torch.stack([item.state.pos for item in self.world.agents], dim=1)
+        distances = torch.cdist(predator_positions, self.prey_pos)
+        distances = distances.masked_fill(~self.alive.unsqueeze(1), float("inf"))
+        nearest_distances = distances.min(dim=-1).values
+        hunt_potential = torch.where(
+            self.alive.any(dim=-1, keepdim=True),
+            -nearest_distances / self.arena,
+            0.0,
+        )
+        agent_index = self.world.agents.index(agent)
+        central_state = torch.cat(
+            [
+                predator_positions.flatten(start_dim=1),
+                torch.stack([item.state.vel for item in self.world.agents], dim=1).flatten(start_dim=1),
+                self.prey_pos.flatten(start_dim=1),
+                self.prey_vel.flatten(start_dim=1),
+                self.alive.float().flatten(start_dim=1),
+            ],
+            dim=-1,
+        )
         return {
             "n_alive": n_alive,
             "pop_ratio": n_alive / self.max_prey,
             "step_catches": self.step_catches,
             "total_catches": self.total_catches,
             "extinct": self.extinct.float(),
+            "hunt_potential": hunt_potential[:, agent_index],
+            "central_state": central_state,
         }
 
     def extra_render(self, env_index: int = 0):
@@ -323,9 +389,8 @@ class Scenario(BaseScenario):
 if __name__ == "__main__":
     device = "cpu"
     num_envs = 1
-    scenario = Scenario()
     env = make_env(
-        scenario=scenario,
+        scenario=Scenario(),
         num_envs=num_envs,
         device=device,
         continuous_actions=True,

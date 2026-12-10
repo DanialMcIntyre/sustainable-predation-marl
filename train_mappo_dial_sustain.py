@@ -23,16 +23,18 @@ from torchrl.envs import VmasEnv
 
 from benchmarl.algorithms import MappoConfig
 from benchmarl.environments import TaskClass
-from benchmarl.experiment import Experiment, ExperimentConfig
+from benchmarl.experiment import ExperimentConfig
 from benchmarl.models.common import Model, ModelConfig
 from benchmarl.models.mlp import MlpConfig
 from tensordict import TensorDictBase
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
-from benchmarl_mappo import LegacyAlignedMappoConfig, LegacyCentralCriticConfig
+from train_mappo_benchmarl import AlignedMappoConfig, CentralCriticConfig
 from train_mappo_benchmarl import align_frame_interval
 from benchmarl_stats import ApproachPenaltyCallback, CentralStateCallback, DistanceShapingCallback, EpisodeStatsCallback
+from benchmarl_convergence import TrainingConverged
 from benchmarl_resume import (
+    DatedExperiment,
     ResumeStateCallback,
     TrainingInterrupted,
     register_existing_checkpoints,
@@ -40,7 +42,7 @@ from benchmarl_resume import (
 )
 from benchmarl.experiment import Callback
 
-
+# Helper functions for building MLPs and applying message gating
 def _mlp(input_size: int, output_size: int, hidden_size: int) -> nn.Sequential:
     return nn.Sequential(
         nn.Linear(input_size, hidden_size),
@@ -50,7 +52,7 @@ def _mlp(input_size: int, output_size: int, hidden_size: int) -> nn.Sequential:
         nn.Linear(hidden_size, output_size),
     )
 
-
+# DIAL policy model for local actors with differentiable inter-agent communication
 def _apply_message_gating(
     messages: torch.Tensor,
     observations: torch.Tensor,
@@ -71,7 +73,7 @@ def _apply_message_gating(
     sender_sees_prey = visible.gt(0).any(dim=-1).unsqueeze(-1)
     return messages * sender_sees_prey.to(dtype=messages.dtype)
 
-
+# DIAL policy model class definition
 class DIALPolicyModel(Model):
     """Local actor with differentiable messages pooled from other agents."""
 
@@ -199,6 +201,7 @@ class DIALPolicyModel(Model):
         return tensordict
 
 
+# Configuration class for the DIAL model, specifying hidden sizes, message sizes, and gating mechanisms
 @dataclass
 class DIALModelConfig(ModelConfig):
     hidden_size: int = 128
@@ -217,7 +220,7 @@ class DIALModelConfig(ModelConfig):
     def associated_class() -> Type[Model]:
         return DIALPolicyModel
 
-
+# Custom task class for the predator-prey environment with DIAL communication
 class PredatorPreyTask(TaskClass):
     """BenchMARL task adapter for the custom predator-prey VMAS scenario."""
 
@@ -312,11 +315,7 @@ class PredatorPreyTask(TaskClass):
     def env_name():
         return "vmas"
 
-
-class TrainingConverged(KeyboardInterrupt):
-    """Stop BenchMARL cleanly after saving a converged experiment."""
-
-
+# Convergence callback for DIAL algorithm with sustainability considerations
 class DIALConvergenceCallback(Callback):
     def __init__(
         self,
@@ -442,8 +441,9 @@ for _checkpoint_class in (
     DIALConvergenceCallback,
 ):
     _checkpoint_class.__module__ = "train_mappo_dial"
+sys.modules.setdefault("train_mappo_dial", sys.modules[__name__])
 
-
+# Define training parameters
 def parse_args(greedy=False):
     parser = argparse.ArgumentParser(description=("Train greedy catch-only MAPPO-DIAL." if greedy else __doc__))
     parser.add_argument("--num-envs", type=int, default=32)
@@ -538,7 +538,7 @@ def parse_args(greedy=False):
         )
     return parser.parse_args()
 
-
+# Validate the architecture of a resumed checkpoint against the current run's configuration
 def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, experiment, greedy=False):
     with (checkpoint.parent.parent / "config.pkl").open("rb") as config_file:
         pickle.load(config_file)
@@ -574,7 +574,7 @@ def validate_resume_architecture(checkpoint, task, policy, critic, algorithm, ex
             + ", or start a new run without --resume. Existing run was not modified."
         )
 
-
+# Main entry point for running the DIAL training experiment with sustainability considerations
 def main(greedy=False):
     args = parse_args(greedy=greedy)
     if greedy and (args.reward_mode != "eq1" or args.n_min != 0 or args.lam != 0 or args.p_ext != 0 or args.pretrain_frames != 0 or args.penalty_ramp_frames != 0):
@@ -635,7 +635,7 @@ def main(greedy=False):
         "penalty_ramp_frames": args.penalty_ramp_frames,
     })
 
-    algorithm_config = LegacyAlignedMappoConfig(**vars(MappoConfig.get_from_yaml()))
+    algorithm_config = AlignedMappoConfig(**vars(MappoConfig.get_from_yaml()))
     algorithm_config.lmbda = args.gae_lambda
     algorithm_config.share_param_critic = args.share_critic_params
     algorithm_config.clip_epsilon = args.clip_coefficient
@@ -651,7 +651,7 @@ def main(greedy=False):
     )
     critic_config = MlpConfig.get_from_yaml()
     if args.critic_state == "full" and not args.share_critic_params:
-        critic_config = LegacyCentralCriticConfig(**vars(critic_config))
+        critic_config = CentralCriticConfig(**vars(critic_config))
 
     experiment_config = ExperimentConfig.get_from_yaml()
     frames_per_batch = args.num_envs * args.rollout_steps
@@ -719,7 +719,7 @@ def main(greedy=False):
         max_extinction_rate=args.max_extinction_rate,
     )
     resume_callback = ResumeStateCallback(stats_callback, convergence_callback)
-    experiment = Experiment(
+    experiment = DatedExperiment(
         task=task,
         algorithm_config=algorithm_config,
         model_config=policy_config,
@@ -727,6 +727,7 @@ def main(greedy=False):
         seed=args.seed,
         config=experiment_config,
         callbacks=[stats_callback, shaping_callback, *state_callbacks, convergence_callback, resume_callback],
+        run_label="mappo_dial_greedy" if greedy else "mappo_dial_sustain",
     )
     if resume_checkpoint is not None:
         register_existing_checkpoints(experiment, resume_checkpoint)

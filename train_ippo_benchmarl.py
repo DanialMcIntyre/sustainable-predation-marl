@@ -12,32 +12,76 @@ import argparse
 import json
 import pickle
 import random
+import sys
+from dataclasses import dataclass
 from pathlib import Path
+from types import MethodType
 
 import numpy as np
 import torch
 from torchrl.envs import VmasEnv
 
 from benchmarl.algorithms import IppoConfig
+from benchmarl.algorithms.ippo import Ippo
 from benchmarl.environments import TaskClass
-from benchmarl.experiment import Experiment, ExperimentConfig
+from benchmarl.experiment import ExperimentConfig
 from benchmarl.models.mlp import MlpConfig
 
 from main import DEFAULT_EPISODE_STEPS, Scenario
-from benchmarl_ippo import LegacyAlignedIppoConfig
-from benchmarl_mappo import LegacyActorConfig
+from train_mappo_benchmarl import ActorConfig
 from benchmarl_stats import EpisodeStatsCallback
 from benchmarl_convergence import EpisodeConvergenceCallback, TrainingConverged
 from benchmarl_resume import (
+    DatedExperiment,
     ResumeStateCallback,
     TrainingInterrupted,
     register_existing_checkpoints,
     resolve_resume_checkpoint,
 )
 
+# Aligned IPPO configuration class for normalizing advantages and handling terminated flags
+@dataclass
+class AlignedIppoConfig(IppoConfig):
+    def get_algorithm(self, experiment):
+        algorithm = super().get_algorithm(experiment)
+        algorithm.process_batch = MethodType(AlignedIppoConfig.process_batch, algorithm)
+        return algorithm
 
+    def process_batch(self, group, batch):
+        done = batch.get(("next", "done"), None)
+        if done is not None:
+            batch.set(
+                ("next", group, "terminated"),
+                done.unsqueeze(-1).expand(*batch.get(group).shape, 1),
+            )
+        batch = Ippo.process_batch(self, group, batch)
+        key = (group, "advantage")
+        advantage = batch.get(key)
+        dimensions = tuple(range(advantage.ndim - 2))
+        mean = advantage.mean(dim=dimensions, keepdim=True)
+        std = advantage.std(dim=dimensions, unbiased=False, keepdim=True)
+        batch.set(key, (advantage - mean) / (std + 1e-8))
+        return batch
+
+    @staticmethod
+    def associated_class():
+        return Ippo
+
+
+AlignedIppoConfig.__module__ = "train_ippo_benchmarl"
+sys.modules.setdefault("benchmarl_ippo", sys.modules[__name__])
+sys.modules.setdefault("train_ippo_benchmarl", sys.modules[__name__])
+
+# Predator-prey task class for the custom VMAS scenario
+def __getattr__(name):
+    if name in {"AlignedIppo", "LegacyAlignedIppo"}:
+        return Ippo
+    if name == "LegacyAlignedIppoConfig":
+        return AlignedIppoConfig
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+# Custom task class for the predator-prey environment within the VMAS framework
 class PredatorPreyTask(TaskClass):
-    """BenchMARL adapter for the custom predator-prey VMAS scenario."""
 
     def __init__(self, config):
         super().__init__(name="predator_prey", config=config)
@@ -128,7 +172,7 @@ class PredatorPreyTask(TaskClass):
     def env_name():
         return "vmas"
 
-
+# Define training parameters
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--num-envs", type=int, default=32)
@@ -224,7 +268,7 @@ def validate_resume_architecture(checkpoint, task_config, model_config, critic_m
     if list(saved_critic_model.num_cells) != list(critic_model_config.num_cells):
         mismatches.append(f"--critic-hidden-size {saved_critic_model.num_cells[0]}")
     if type(saved_model) is not type(model_config):
-        distribution = "legacy" if isinstance(saved_model, LegacyActorConfig) else "benchmarl"
+        distribution = "legacy" if isinstance(saved_model, ActorConfig) else "benchmarl"
         mismatches.append(f"--actor-distribution {distribution}")
     if type(saved_critic_model) is not type(critic_model_config):
         mismatches.append("matching critic architecture")
@@ -239,10 +283,8 @@ def validate_resume_architecture(checkpoint, task_config, model_config, critic_m
             + ", or start a new run without --resume. Existing run was not modified."
         )
 
-
-def main():
-    args = parse_args()
-
+# Validate command-line arguments
+def validate_args(args):
     if args.num_envs < 1 or args.rollout_steps < 1 or args.max_steps < 1:
         raise ValueError("num-envs, rollout-steps, and max-steps must be positive")
     if args.minibatches < 1 or args.update_epochs < 1 or args.max_iters < 1 or args.stats_interval < 1:
@@ -260,14 +302,18 @@ def main():
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available.")
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.set_num_threads(args.cpu_threads)
+# Seed the training environment and set CPU threads
+def seed_training(seed, cpu_threads):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.set_num_threads(cpu_threads)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
+        torch.cuda.manual_seed_all(seed)
 
-    task = PredatorPreyTask({
+# Build task configuration dictionary from command-line arguments
+def build_task_config(args):
+    return {
         "max_steps": args.max_steps,
         "n_predators": args.n_predators,
         "max_prey": args.max_prey,
@@ -286,9 +332,11 @@ def main():
         "p_ext": args.p_ext,
         "spawn_interval": args.spawn_interval,
         "spawn_radius": args.spawn_radius,
-    })
+    }
 
-    algorithm_config = LegacyAlignedIppoConfig(**vars(IppoConfig.get_from_yaml()))
+# Build algorithm and model configurations from command-line arguments
+def build_algorithm_and_models(args):
+    algorithm_config = AlignedIppoConfig(**vars(IppoConfig.get_from_yaml()))
     algorithm_config.lmbda = args.gae_lambda
     algorithm_config.share_param_critic = args.share_critic_params
     algorithm_config.clip_epsilon = args.clip_coefficient
@@ -298,60 +346,73 @@ def main():
     model_config = MlpConfig.get_from_yaml()
     model_config.num_cells = [args.actor_hidden_size, args.actor_hidden_size]
     if args.actor_distribution == "legacy":
-        model_config = LegacyActorConfig(**vars(model_config))
+        model_config = ActorConfig(**vars(model_config))
         algorithm_config.scale_mapping = "exp"
+
     critic_model_config = MlpConfig.get_from_yaml()
     critic_model_config.num_cells = [args.critic_hidden_size, args.critic_hidden_size]
+    return algorithm_config, model_config, critic_model_config
 
-    experiment_config = ExperimentConfig.get_from_yaml()
-    experiment_config.train_device = args.device
-    experiment_config.sampling_device = args.device
-    experiment_config.share_policy_params = args.share_policy_params
-    experiment_config.gamma = args.gamma
-    experiment_config.lr = args.learning_rate
-    experiment_config.adam_eps = 1e-5
-    experiment_config.clip_grad_norm = True
-    experiment_config.clip_grad_val = 0.5
-    experiment_config.max_n_iters = args.max_iters
-    experiment_config.max_n_frames = None
+# Build experiment configuration from command-line arguments
+def build_experiment_config(args):
+    config = ExperimentConfig.get_from_yaml()
     frames_per_batch = args.num_envs * args.rollout_steps
-    experiment_config.on_policy_collected_frames_per_batch = frames_per_batch
-    experiment_config.on_policy_n_envs_per_worker = args.num_envs
-    experiment_config.on_policy_n_minibatch_iters = args.update_epochs
-    experiment_config.on_policy_minibatch_size = max(
+    config.train_device = args.device
+    config.sampling_device = args.device
+    config.share_policy_params = args.share_policy_params
+    config.gamma = args.gamma
+    config.lr = args.learning_rate
+    config.adam_eps = 1e-5
+    config.clip_grad_norm = True
+    config.clip_grad_val = 0.5
+    config.max_n_iters = args.max_iters
+    config.max_n_frames = None
+    config.on_policy_collected_frames_per_batch = frames_per_batch
+    config.on_policy_n_envs_per_worker = args.num_envs
+    config.on_policy_n_minibatch_iters = args.update_epochs
+    config.on_policy_minibatch_size = max(
         1, (frames_per_batch + args.minibatches - 1) // args.minibatches
     )
-    experiment_config.evaluation = False
-    experiment_config.evaluation_interval = 40_960
-    experiment_config.loggers = []
-    experiment_config.create_json = False
+    config.evaluation = False
+    config.evaluation_interval = 40_960
+    config.loggers = []
+    config.create_json = False
+
     checkpoint_interval = args.checkpoint_interval
     if checkpoint_interval is None:
         checkpoint_interval = 10 * frames_per_batch
-    experiment_config.checkpoint_interval = align_frame_interval(
-        checkpoint_interval, frames_per_batch
-    )
-    if experiment_config.checkpoint_interval != checkpoint_interval:
+    config.checkpoint_interval = align_frame_interval(checkpoint_interval, frames_per_batch)
+    if config.checkpoint_interval != checkpoint_interval:
         print(
             f"Aligning checkpoint interval from {checkpoint_interval:,} to "
-            f"{experiment_config.checkpoint_interval:,} frames "
+            f"{config.checkpoint_interval:,} frames "
             f"({frames_per_batch:,} frames per batch)."
         )
-    experiment_config.checkpoint_at_end = True
+    config.checkpoint_at_end = True
+    return config, frames_per_batch
+
+# Prepare for resuming training from a checkpoint if specified
+def prepare_resume(args, task_config, model_config, critic_model_config, algorithm_config, experiment_config):
     save_folder = Path(args.save_folder)
     save_folder.mkdir(parents=True, exist_ok=True)
-    resume_checkpoint = resolve_resume_checkpoint(
-        save_folder, args.resume, args.resume_from
-    )
-    if resume_checkpoint is not None:
+    checkpoint = resolve_resume_checkpoint(save_folder, args.resume, args.resume_from)
+    if checkpoint is not None:
         validate_resume_architecture(
-            resume_checkpoint, task.config, model_config, critic_model_config, algorithm_config, experiment_config
+            checkpoint,
+            task_config,
+            model_config,
+            critic_model_config,
+            algorithm_config,
+            experiment_config,
         )
-        save_folder = resume_checkpoint.parent.parent.parent
-        experiment_config.restore_file = str(resume_checkpoint)
-        print(f"Resuming IPPO from checkpoint: {resume_checkpoint}")
+        save_folder = checkpoint.parent.parent.parent
+        experiment_config.restore_file = str(checkpoint)
+        print(f"Resuming IPPO from checkpoint: {checkpoint}")
     experiment_config.save_folder = str(save_folder)
+    return checkpoint
 
+# Build callbacks for monitoring training progress
+def build_callbacks(args):
     stats_callback = EpisodeStatsCallback("IPPO", interval=args.stats_interval)
     convergence_callback = EpisodeConvergenceCallback(
         stats_callback=stats_callback,
@@ -364,32 +425,13 @@ def main():
         max_extinction_rate=args.max_extinction_rate,
     )
     resume_callback = ResumeStateCallback(stats_callback, convergence_callback)
-    experiment = Experiment(
-        task=task,
-        algorithm_config=algorithm_config,
-        model_config=model_config,
-        critic_model_config=critic_model_config,
-        seed=args.seed,
-        config=experiment_config,
-        callbacks=[stats_callback, convergence_callback, resume_callback],
-    )
-    if resume_checkpoint is not None:
-        register_existing_checkpoints(experiment, resume_checkpoint)
+    return stats_callback, convergence_callback, resume_callback
 
-    print("Starting BenchMARL IPPO on custom predator-prey VMAS scenario")
-    print(f"  Device: {args.device}")
-    print(f"  Environments: {args.num_envs}")
-    print(f"  Frames per batch: {frames_per_batch}")
-    print(f"  Policy parameter sharing: {args.share_policy_params}")
-    print(f"  Critic parameter sharing: {args.share_critic_params}")
-    print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
-    print(
-        f"  Convergence: {args.convergence_window}-episode windows, "
-        f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
-    )
+# Run the experiment and handle training convergence or interruption
+def run_experiment(experiment, resume_callback):
+    previous_handlers = resume_callback.install_signal_handlers()
     converged = False
     interrupted = False
-    previous_signal_handlers = resume_callback.install_signal_handlers()
     try:
         experiment.run()
     except TrainingConverged:
@@ -397,11 +439,11 @@ def main():
     except TrainingInterrupted:
         interrupted = True
     finally:
-        resume_callback.restore_signal_handlers(previous_signal_handlers)
+        resume_callback.restore_signal_handlers(previous_handlers)
+    return converged, interrupted
 
-    if converged or interrupted:
-        stats_callback._record_stats(experiment.n_iters_performed)
-        stats_callback.write_artifacts()
+# Save a summary of the training progress and results
+def save_training_summary(args, experiment, convergence_callback, converged, interrupted):
     summary = convergence_callback.summary(
         safety_limit_reached=not converged
         and experiment.n_iters_performed >= args.max_iters
@@ -427,6 +469,56 @@ def main():
     with summary_path.open("w", encoding="utf-8") as summary_file:
         json.dump(summary, summary_file, indent=2)
     print(f"[convergence][IPPO] {summary['stop_reason']}; summary: {summary_path}")
+
+# Main entry point for the training script
+def main():
+    args = parse_args()
+    validate_args(args)
+    seed_training(args.seed, args.cpu_threads)
+
+    task_config = build_task_config(args)
+    task = PredatorPreyTask(task_config)
+    algorithm_config, model_config, critic_model_config = build_algorithm_and_models(args)
+    experiment_config, frames_per_batch = build_experiment_config(args)
+    resume_checkpoint = prepare_resume(
+        args,
+        task.config,
+        model_config,
+        critic_model_config,
+        algorithm_config,
+        experiment_config,
+    )
+    stats_callback, convergence_callback, resume_callback = build_callbacks(args)
+    experiment = DatedExperiment(
+        task=task,
+        algorithm_config=algorithm_config,
+        model_config=model_config,
+        critic_model_config=critic_model_config,
+        seed=args.seed,
+        config=experiment_config,
+        callbacks=[stats_callback, convergence_callback, resume_callback],
+        run_label="ippo",
+    )
+    if resume_checkpoint is not None:
+        register_existing_checkpoints(experiment, resume_checkpoint)
+
+    print("Starting BenchMARL IPPO on custom predator-prey VMAS scenario")
+    print(f"  Device: {args.device}")
+    print(f"  Environments: {args.num_envs}")
+    print(f"  Frames per batch: {frames_per_batch}")
+    print(f"  Policy parameter sharing: {args.share_policy_params}")
+    print(f"  Critic parameter sharing: {args.share_critic_params}")
+    print(f"  Reward: {args.reward_mode}; spawn interval: {args.spawn_interval}")
+    print(
+        f"  Convergence: {args.convergence_window}-episode windows, "
+        f"{args.convergence_patience} stable checks after {args.min_episodes} episodes"
+    )
+    converged, interrupted = run_experiment(experiment, resume_callback)
+
+    if converged or interrupted:
+        stats_callback._record_stats(experiment.n_iters_performed)
+        stats_callback.write_artifacts()
+    save_training_summary(args, experiment, convergence_callback, converged, interrupted)
 
 
 if __name__ == "__main__":

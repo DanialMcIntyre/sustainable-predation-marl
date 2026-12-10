@@ -4,11 +4,58 @@ import random
 import signal
 import warnings
 from collections import deque
+from datetime import datetime
+import pickle
 from pathlib import Path
 
 import numpy as np
 import torch
-from benchmarl.experiment import Callback
+from benchmarl.experiment import Callback, Experiment
+
+
+class DatedExperiment(Experiment):
+    """BenchMARL experiment with concise model-and-date run directory names."""
+
+    def __init__(self, *args, run_label: str, **kwargs):
+        self.run_label = run_label
+        super().__init__(*args, **kwargs)
+
+    def _setup_name(self):
+        self.algorithm_name = self.algorithm_config.associated_class().__name__.lower()
+        self.model_name = self.model_config.associated_class().__name__.lower()
+        self.critic_model_name = self.critic_model_config.associated_class().__name__.lower()
+        self.environment_name = self.task.env_name().lower()
+        self.task_name = self.task.name.lower()
+        self._checkpointed_files = deque([])
+
+        if self.config.save_folder is not None:
+            save_folder = Path(self.config.save_folder)
+        elif self.config.restore_file is not None:
+            save_folder = Path(self.config.restore_file).parent.parent.parent.resolve()
+        else:
+            save_folder = Path.cwd()
+
+        if self.config.restore_file is not None:
+            self.name = Path(self.config.restore_file).parent.parent.resolve().name
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.name = f"{self.run_label}_{timestamp}"
+            suffix = 2
+            while (save_folder / self.name).exists():
+                self.name = f"{self.run_label}_{timestamp}_{suffix:02d}"
+                suffix += 1
+        self.folder_name = save_folder / self.name
+        self.folder_name.mkdir(parents=False, exist_ok=True)
+
+        with (self.folder_name / "config.pkl").open("wb") as config_file:
+            pickle.dump(self.task, config_file)
+            pickle.dump(self.task.config if self.task.config is not None else {}, config_file)
+            pickle.dump(self.algorithm_config, config_file)
+            pickle.dump(self.model_config, config_file)
+            pickle.dump(self.seed, config_file)
+            pickle.dump(self.config, config_file)
+            pickle.dump(self.critic_model_config, config_file)
+            pickle.dump(self.callbacks, config_file)
 
 
 class TrainingInterrupted(KeyboardInterrupt):

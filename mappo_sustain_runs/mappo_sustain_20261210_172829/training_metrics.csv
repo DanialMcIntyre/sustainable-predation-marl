@@ -1,0 +1,5 @@
+update,frames,completed_episodes,window_episodes,mean_episode_reward,mean_catches_per_episode,mean_prey_population_ratio,extinction_rate,mean_episode_length_steps,mean_time_to_extinction_steps
+100,409600,384,100,0.16,0.16,0.9238137127685561,0.0,1000.0,
+200,819200,800,100,0.26,0.26,0.9224797125244156,0.0,1000.0,
+300,1228800,1216,100,0.23,0.23,0.922178695678712,0.0,1000.0,
+400,1638400,1632,100,0.25,0.25,0.9219197058105482,0.0,1000.0,
