@@ -4,10 +4,11 @@ import argparse
 import importlib
 import math
 import pickle
+import shutil
 import sys
 import tempfile
 import time
-from pathlib import Path, PurePosixPath, PureWindowsPath, WindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
 import torch
@@ -20,7 +21,17 @@ from main import SHOW_VISION_RANGES
 def load_experiment_checkpoint(checkpoint_path, experiment_patch):
     from benchmarl.experiment import Experiment
 
-    with patch("pathlib.WindowsPath", WindowsPath):
+    checkpoint_path = Path(checkpoint_path).resolve()
+    if checkpoint_path.parent.name != "checkpoints":
+        staged_experiment = Path(experiment_patch["save_folder"]) / "checkpoint-layout"
+        staged_checkpoints = staged_experiment / "checkpoints"
+        staged_checkpoints.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(checkpoint_path.parent / "config.pkl", staged_experiment / "config.pkl")
+        staged_checkpoint = staged_checkpoints / checkpoint_path.name
+        staged_checkpoint.symlink_to(checkpoint_path)
+        checkpoint_path = staged_checkpoint
+
+    with patch("pathlib.WindowsPath", PureWindowsPath):
         return Experiment.reload_from_file(
             str(checkpoint_path), experiment_patch=experiment_patch
         )
@@ -107,6 +118,8 @@ def _import_training_modules():
 def _read_run_config(checkpoint_path: Path):
     config_path = checkpoint_path.parent.parent / "config.pkl"
     if not config_path.is_file():
+        config_path = checkpoint_path.parent / "config.pkl"
+    if not config_path.is_file():
         raise FileNotFoundError(f"Experiment config not found beside checkpoint: {config_path}")
     with patch("pathlib.PosixPath", PurePosixPath), patch("pathlib.WindowsPath", PureWindowsPath):
         with config_path.open("rb") as config_file:
@@ -140,7 +153,7 @@ def _find_checkpoint(folder: Path) -> Path:
         raise FileNotFoundError(f"Checkpoint folder not found: {folder}")
     checkpoints = [
         path for path in folder.rglob("checkpoint_*.pt")
-        if path.is_file() and path.parent.name == "checkpoints"
+        if path.is_file() and (path.parent == folder or path.parent.name == "checkpoints")
     ]
     if not checkpoints:
         raise FileNotFoundError(f"No BenchMARL checkpoints found under {folder}")

@@ -1,0 +1,7 @@
+rank,model,episodes,mean_catches_per_episode,std_catches_per_episode,mean_environment_reward,mean_prey_population_ratio,extinction_rate,mean_episode_steps,checkpoint
+1,MAPPO-DIAL sustainability,100,19.42,2.7970698954441593,19.42,0.47864684831438575,0.18,935.9,/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/saved_policies/mappo_dial_sustain_v1/checkpoints/checkpoint_45056000.pt
+2,MAPPO sustainability,100,18.87,2.166356388039604,18.87,0.5364676430715956,0.06,976.75,/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/saved_policies/mappo_sustain_v1/checkpoints/checkpoint_103219200.pt
+3,MAPPO sustainability,100,18.68,4.337925771610206,18.68,0.4256964154350255,0.39,816.39,/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/saved_policies/mappo_sustain_eq2/checkpoint_50585600.pt
+4,IPPO,100,12.64,4.78020920044301,12.64,0.36156995249113527,0.95,414.06,/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/saved_policies/ippo_v1/checkpoints/checkpoint_22904832.pt
+5,MAPPO-DIAL greedy,100,12.61,3.936737227705197,12.61,0.2951409997878243,0.99,401.53,/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/saved_policies/mappo_dial_v1/checkpoints/checkpoint_87449600.pt
+6,MAPPO,100,12.54,3.9684253804248355,12.54,0.32041467321303385,0.97,407.69,/Users/danialmcintyre/Documents/University/Fifth year/COMP 4900I/Project/repo/saved_policies/mappo_v1/checkpoints/checkpoint_65740800.pt

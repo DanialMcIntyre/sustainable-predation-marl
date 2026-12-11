@@ -1,38 +1,48 @@
 # Predator-Prey MARL
 
-This repository contains a VMAS predator-prey environment and BenchMARL training and playback entry points for IPPO, MAPPO, and MAPPO-DIAL. Run commands from the repository root. The project virtual environment is `.venv/`.
+This repository contains a VMAS predator-prey environment and BenchMARL training and playback entry points for IPPO, MAPPO, and MAPPO-DIAL. Run commands from the repository root.
 
 ## Quick Start
 
 Train the standard algorithms:
 
 ```bash
-./.venv/bin/python train_ippo_benchmarl.py
-./.venv/bin/python train_mappo_benchmarl.py
+python train_ippo_benchmarl.py
+python train_mappo_benchmarl.py
 ```
 
 Train MAPPO with sustainability rewards, or MAPPO-DIAL with sustainability rewards:
 
 ```bash
-./.venv/bin/python train_mappo_sustain.py
-./.venv/bin/python train_mappo_dial_sustain.py
+python train_mappo_sustain.py
+python train_mappo_dial_sustain.py
 ```
 
 Train catch-only MAPPO-DIAL with MAPPO-style distance shaping:
 
 ```bash
-./.venv/bin/python train_mappo_dial_benchmarl.py
+python train_mappo_dial_benchmarl.py
 ```
 
 Play the newest checkpoint under `saved_policies/`, or select a run folder or checkpoint directly:
 
 ```bash
-./.venv/bin/python play_checkpoint.py
-./.venv/bin/python play_checkpoint.py --folder mappo_sustain_runs
-./.venv/bin/python play_checkpoint.py --checkpoint saved_policies/mappo_v1/checkpoints/checkpoint_65331200.pt
+python play_checkpoint.py
+python play_checkpoint.py --folder mappo_sustain_runs
+python play_checkpoint.py --checkpoint saved_policies/mappo_v1/checkpoints/checkpoint_65331200.pt
 ```
 
 Playback supports environment overrides. For example, `--spawn-interval 100` changes prey spawning to one spawn opportunity every 100 steps; `--spawn-interval 0` disables spawning. Use `play_checkpoint.py --help` for all options. Overrides apply only to playback and do not rewrite the saved run configuration.
+
+Compare checkpoints from multiple run folders with a shared evaluation environment:
+
+```bash
+python compare_checkpoints.py \
+	--folders saved_policies/mappo_v1 saved_policies/ippo_v1 \
+	--episodes 20 --seed 1000 --output comparison.csv
+```
+
+By default, the first folder supplies the shared environment configuration. Use `--environment-from FOLDER` to choose another run's settings, or pass environment options such as `--prey-speed`, `--arena`, or `--spawn-interval` to override them for every checkpoint. The tool prints and saves a CSV table ranked primarily by catches per episode, then survival and remaining prey population. Use `compare_checkpoints.py --help` for all options.
 
 ## Source Files
 
@@ -45,6 +55,7 @@ Playback supports environment overrides. For example, `--spawn-interval 100` cha
 | `train_mappo_dial_sustain.py` | MAPPO-DIAL trainer. Uses differentiable inter-predator messages and sustainability rewards by default. |
 | `train_mappo_dial_benchmarl.py` | Small entry point for catch-only MAPPO-DIAL with MAPPO-style distance shaping; it calls `train_mappo_dial.main(greedy=True)`. |
 | `play_checkpoint.py` | Unified visual playback for BenchMARL MAPPO, IPPO, DIAL, and sustainability checkpoints. Detects the checkpoint family from its saved config. |
+| `compare_checkpoints.py` | Headless evaluation of checkpoints from multiple run folders; reports catches, reward, prey population, extinction, and episode length in a ranked table and CSV. |
 | `benchmarl_stats.py` | BenchMARL callbacks for centralized critic state, MAPPO distance shaping, DIAL approach shaping, episode statistics, CSV metrics, and plots. |
 | `benchmarl_convergence.py` | Episode-window convergence callback shared by IPPO and MAPPO; checks metric stability plus catches/extinction targets. |
 | `benchmarl_resume.py` | Checkpoint discovery and resume helpers; saves/restores optimizer, RNG, stats, and convergence state, and handles graceful stop signals. |
