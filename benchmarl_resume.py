@@ -1,5 +1,3 @@
-"""Checkpoint discovery, optimizer state, and graceful-stop helpers."""
-
 import random
 import signal
 import warnings
@@ -13,9 +11,8 @@ import torch
 from benchmarl.experiment import Callback, Experiment
 
 
+# Custom Experiment class that includes a run label and handles dated folder naming
 class DatedExperiment(Experiment):
-    """BenchMARL experiment with concise model-and-date run directory names."""
-
     def __init__(self, *args, run_label: str, **kwargs):
         self.run_label = run_label
         super().__init__(*args, **kwargs)
@@ -61,7 +58,7 @@ class DatedExperiment(Experiment):
 class TrainingInterrupted(KeyboardInterrupt):
     """Signal BenchMARL to exit after a safe update-boundary checkpoint."""
 
-
+# Functions to locate and register existing checkpoints for resuming training
 def latest_checkpoint(save_folder: Path) -> Path:
     save_folder = Path(save_folder).expanduser().resolve()
     checkpoints = list(save_folder.glob("*/checkpoints/checkpoint_*.pt"))
@@ -72,15 +69,14 @@ def latest_checkpoint(save_folder: Path) -> Path:
         )
     return max(checkpoints, key=lambda path: path.stat().st_mtime)
 
-
+# Register all existing checkpoint files in the experiment's checkpointed files list
 def register_existing_checkpoints(experiment, checkpoint: Path):
-    """Keep resumed run checkpoint rotation aware of files already on disk."""
     checkpoint_dir = Path(checkpoint).expanduser().resolve().parent
     experiment._checkpointed_files.extend(
         sorted(checkpoint_dir.glob("checkpoint_*.pt"), key=lambda path: path.stat().st_mtime)
     )
 
-
+# Resolve the appropriate checkpoint to resume from
 def resolve_resume_checkpoint(save_folder: Path, resume: bool, resume_from: str | None):
     if resume and resume_from:
         raise ValueError("Use either --resume or --resume-from, not both")
@@ -93,9 +89,8 @@ def resolve_resume_checkpoint(save_folder: Path, resume: bool, resume_from: str 
         return latest_checkpoint(save_folder)
     return None
 
-
+# Callback to manage resuming training from checkpoints
 class ResumeStateCallback(Callback):
-    """Persist optimizer, callback progress, and RNG state beside BenchMARL state."""
 
     def __init__(self, stats_callback, convergence_callback=None):
         super().__init__()

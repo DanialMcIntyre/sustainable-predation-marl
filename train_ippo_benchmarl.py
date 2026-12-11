@@ -1,13 +1,3 @@
-"""Train the custom predator-prey VMAS scenario with BenchMARL IPPO.
-
-Place this file beside main.py (the file defining Scenario).
-Install dependencies with:
-    pip install benchmarl torchrl vmas numpy matplotlib
-
-BenchMARL handles collection, IPPO, GAE, PPO optimization, and checkpointing.
-The custom VMAS Scenario remains the source of environment dynamics and rewards.
-"""
-
 import argparse
 import json
 import pickle
@@ -242,47 +232,6 @@ def parse_args():
     return parser.parse_args()
 
 
-def align_frame_interval(interval, frames_per_batch):
-    if interval < 0:
-        raise ValueError("checkpoint-interval must be non-negative")
-    if interval == 0:
-        return 0
-    return ((interval + frames_per_batch - 1) // frames_per_batch) * frames_per_batch
-
-
-def validate_resume_architecture(checkpoint, task_config, model_config, critic_model_config, algorithm_config, experiment_config):
-    with (checkpoint.parent.parent / "config.pkl").open("rb") as config_file:
-        pickle.load(config_file)
-        saved_task = pickle.load(config_file)
-        saved_algorithm = pickle.load(config_file)
-        saved_model = pickle.load(config_file)
-        pickle.load(config_file)
-        saved_experiment = pickle.load(config_file)
-        saved_critic_model = pickle.load(config_file)
-    mismatches = []
-    for key in ("n_predators", "max_prey"):
-        if saved_task.get(key) != task_config[key]:
-            mismatches.append(f"--{key.replace('_', '-')} {saved_task.get(key)}")
-    if list(saved_model.num_cells) != list(model_config.num_cells):
-        mismatches.append(f"--actor-hidden-size {saved_model.num_cells[0]}")
-    if list(saved_critic_model.num_cells) != list(critic_model_config.num_cells):
-        mismatches.append(f"--critic-hidden-size {saved_critic_model.num_cells[0]}")
-    if type(saved_model) is not type(model_config):
-        distribution = "legacy" if isinstance(saved_model, ActorConfig) else "benchmarl"
-        mismatches.append(f"--actor-distribution {distribution}")
-    if type(saved_critic_model) is not type(critic_model_config):
-        mismatches.append("matching critic architecture")
-    if saved_algorithm.share_param_critic != algorithm_config.share_param_critic:
-        mismatches.append("matching --share-critic-params setting")
-    if saved_experiment.share_policy_params != experiment_config.share_policy_params:
-        mismatches.append("matching --share-policy-params setting")
-    if mismatches:
-        raise ValueError(
-            "Checkpoint architecture does not match this run. Resume with "
-            + ", ".join(mismatches)
-            + ", or start a new run without --resume. Existing run was not modified."
-        )
-
 # Validate command-line arguments
 def validate_args(args):
     if args.num_envs < 1 or args.rollout_steps < 1 or args.max_steps < 1:
@@ -353,6 +302,14 @@ def build_algorithm_and_models(args):
     critic_model_config.num_cells = [args.critic_hidden_size, args.critic_hidden_size]
     return algorithm_config, model_config, critic_model_config
 
+# Align checkpoint intervals with complete rollout batches.
+def align_frame_interval(interval, frames_per_batch):
+    if interval < 0:
+        raise ValueError("checkpoint-interval must be non-negative")
+    if interval == 0:
+        return 0
+    return ((interval + frames_per_batch - 1) // frames_per_batch) * frames_per_batch
+
 # Build experiment configuration from command-line arguments
 def build_experiment_config(args):
     config = ExperimentConfig.get_from_yaml()
@@ -390,6 +347,40 @@ def build_experiment_config(args):
         )
     config.checkpoint_at_end = True
     return config, frames_per_batch
+
+# Resume support
+def validate_resume_architecture(checkpoint, task_config, model_config, critic_model_config, algorithm_config, experiment_config):
+    with (checkpoint.parent.parent / "config.pkl").open("rb") as config_file:
+        pickle.load(config_file)
+        saved_task = pickle.load(config_file)
+        saved_algorithm = pickle.load(config_file)
+        saved_model = pickle.load(config_file)
+        pickle.load(config_file)
+        saved_experiment = pickle.load(config_file)
+        saved_critic_model = pickle.load(config_file)
+    mismatches = []
+    for key in ("n_predators", "max_prey"):
+        if saved_task.get(key) != task_config[key]:
+            mismatches.append(f"--{key.replace('_', '-')} {saved_task.get(key)}")
+    if list(saved_model.num_cells) != list(model_config.num_cells):
+        mismatches.append(f"--actor-hidden-size {saved_model.num_cells[0]}")
+    if list(saved_critic_model.num_cells) != list(critic_model_config.num_cells):
+        mismatches.append(f"--critic-hidden-size {saved_critic_model.num_cells[0]}")
+    if type(saved_model) is not type(model_config):
+        distribution = "legacy" if isinstance(saved_model, ActorConfig) else "benchmarl"
+        mismatches.append(f"--actor-distribution {distribution}")
+    if type(saved_critic_model) is not type(critic_model_config):
+        mismatches.append("matching critic architecture")
+    if saved_algorithm.share_param_critic != algorithm_config.share_param_critic:
+        mismatches.append("matching --share-critic-params setting")
+    if saved_experiment.share_policy_params != experiment_config.share_policy_params:
+        mismatches.append("matching --share-policy-params setting")
+    if mismatches:
+        raise ValueError(
+            "Checkpoint architecture does not match this run. Resume with "
+            + ", ".join(mismatches)
+            + ", or start a new run without --resume. Existing run was not modified."
+        )
 
 # Prepare for resuming training from a checkpoint if specified
 def prepare_resume(args, task_config, model_config, critic_model_config, algorithm_config, experiment_config):

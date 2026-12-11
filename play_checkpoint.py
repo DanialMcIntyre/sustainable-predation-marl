@@ -1,5 +1,3 @@
-"""Play any BenchMARL predator-prey checkpoint from one command."""
-
 import argparse
 import importlib
 import math
@@ -18,6 +16,7 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 from main import SHOW_VISION_RANGES
 
 
+# Load an experiment checkpoint and handle the checkpoint layout if necessary
 def load_experiment_checkpoint(checkpoint_path, experiment_patch):
     from benchmarl.experiment import Experiment
 
@@ -36,7 +35,7 @@ def load_experiment_checkpoint(checkpoint_path, experiment_patch):
             str(checkpoint_path), experiment_patch=experiment_patch
         )
 
-
+# Add command-line options for the environment
 def add_environment_options(parser):
     options = (
         ("spawn-interval", int, "Steps between prey spawns; 0 disables spawning"),
@@ -57,7 +56,7 @@ def add_environment_options(parser):
     for name, value_type, help_text in options:
         parser.add_argument(f"--{name}", type=value_type, default=None, help=help_text)
 
-
+# Generate the playback task configuration based on saved config and command-line arguments
 def playback_task_config(saved_config, args):
     config = dict(saved_config)
     keys = (
@@ -90,7 +89,7 @@ def playback_task_config(saved_config, args):
         raise ValueError("--alpha must be between zero and one for eq2")
     return config
 
-
+# Print any environment overrides compared to the saved configuration
 def print_environment_overrides(saved_config, config):
     overrides = {key: value for key, value in config.items() if saved_config.get(key) != value}
     if overrides:
@@ -98,14 +97,14 @@ def print_environment_overrides(saved_config, config):
             f"{key}={value}" for key, value in overrides.items()
         ))
 
-
+# Resolve a given path, expanding user and handling relative paths
 def _resolve_path(path: Path) -> Path:
     path = path.expanduser()
     if path.is_absolute() or path.exists():
         return path.resolve()
     return (Path(__file__).resolve().parent / path).resolve()
 
-
+# Import the necessary training modules for MAPPO and IPPO, and set up DIAL in the main module context
 def _import_training_modules():
     mappo = importlib.import_module("train_mappo_benchmarl")
     ippo = importlib.import_module("train_ippo_benchmarl")
@@ -114,7 +113,7 @@ def _import_training_modules():
         setattr(sys.modules["__main__"], name, getattr(dial, name))
     return mappo, ippo, dial
 
-
+# Read the run configuration from the checkpoint's associated config.pkl file
 def _read_run_config(checkpoint_path: Path):
     config_path = checkpoint_path.parent.parent / "config.pkl"
     if not config_path.is_file():
@@ -131,7 +130,7 @@ def _read_run_config(checkpoint_path: Path):
         "model_config": objects[3],
     }
 
-
+# Determine the kind of checkpoint based on the run configuration
 def _checkpoint_kind(run_config) -> str:
     task = run_config["task"]
     task_config = run_config["task_config"]
@@ -147,7 +146,7 @@ def _checkpoint_kind(run_config) -> str:
         return "MAPPO sustainability"
     return "MAPPO"
 
-
+# Find the most recent checkpoint file under the given folder, considering both direct and "checkpoints" subfolder locations
 def _find_checkpoint(folder: Path) -> Path:
     if not folder.is_dir():
         raise FileNotFoundError(f"Checkpoint folder not found: {folder}")
@@ -159,7 +158,7 @@ def _find_checkpoint(folder: Path) -> Path:
         raise FileNotFoundError(f"No BenchMARL checkpoints found under {folder}")
     return max(checkpoints, key=lambda path: path.stat().st_mtime).resolve()
 
-
+# Parse command-line arguments for checkpoint playback
 def _parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
@@ -174,7 +173,7 @@ def _parse_args():
     add_environment_options(parser)
     return parser.parse_args()
 
-
+# Main function to play back a checkpoint in the environment
 def main():
     args = _parse_args()
     if args.frame_delay < 0:

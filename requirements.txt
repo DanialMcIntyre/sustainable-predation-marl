@@ -1,0 +1,8 @@
+benchmarl==1.5.2
+matplotlib==3.11.2
+numpy==2.4.6
+pyglet==1.5.27
+tensordict==0.11.0
+torch==2.15.0
+torchrl==0.11.1
+vmas==1.5.2

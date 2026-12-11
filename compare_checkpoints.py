@@ -1,5 +1,3 @@
-"""Evaluate BenchMARL predator-prey checkpoints side by side without rendering."""
-
 import argparse
 import csv
 import math
@@ -23,7 +21,7 @@ from play_checkpoint import (
     playback_task_config,
 )
 
-
+# Functions and utilities for comparing multiple experiment checkpoints
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -84,7 +82,7 @@ def _evaluation_config(saved_config, args):
     config["penalty_ramp_frames"] = 0
     return config
 
-
+# Evaluate a single checkpoint in the environment and collect episode-level results
 def _evaluate_checkpoint(checkpoint, run_config, env_config, args, temp_root):
     temporary_output = tempfile.TemporaryDirectory(prefix="checkpoint-eval-", dir=temp_root)
     experiment = None
@@ -162,7 +160,7 @@ def _evaluate_checkpoint(checkpoint, run_config, env_config, args, temp_root):
         ),
     }
 
-
+# Rank the evaluated checkpoints based on performance metrics
 def _rank(results):
     ordered = sorted(
         results,
@@ -178,7 +176,7 @@ def _rank(results):
         result["rank"] = rank
     return ordered
 
-
+# Write the comparison results to a CSV file
 def _write_csv(results, output_path):
     fields = [
         "rank", "model", "episodes", "mean_catches_per_episode",
@@ -193,6 +191,7 @@ def _write_csv(results, output_path):
         writer.writerows(results)
 
 
+# Print the comparison results in a formatted table
 def _print_table(results):
     columns = (
         ("rank", "Rank"),
@@ -220,7 +219,7 @@ def _print_table(results):
     for row in rows[1:]:
         print(" | ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
 
-
+# Main entry point for the script
 def main():
     args = parse_args()
     if args.episodes < 1:

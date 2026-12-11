@@ -1,8 +1,3 @@
-"""Rolling episode statistics and plots for BenchMARL training runs.
-
-Matplotlib is required to generate the final training_curves.png.
-"""
-
 import csv
 from collections import deque
 from pathlib import Path
@@ -11,7 +6,7 @@ import matplotlib.pyplot as plt
 import torch
 from benchmarl.experiment import Callback
 
-
+# Callbacks for handling central state, distance shaping, approach penalties, and episode statistics during training
 class CentralStateCallback(Callback):
     def __init__(self, group: str = "predators"):
         super().__init__()
@@ -21,7 +16,7 @@ class CentralStateCallback(Callback):
         batch.set("state", batch.get((self.group, "info", "central_state"))[..., 0, :])
         batch.set(("next", "state"), batch.get(("next", self.group, "info", "central_state"))[..., 0, :])
 
-
+# Callback to apply distance shaping to rewards based on hunt potential changes
 class DistanceShapingCallback(Callback):
     def __init__(self, coefficient: float, gamma: float, group: str = "predators", clamp_reward: bool = True):
         super().__init__()
@@ -42,7 +37,7 @@ class DistanceShapingCallback(Callback):
             shaped = shaped.clamp(-1.0, 1.0)
         batch.set(("next", self.group, "reward"), shaped)
 
-
+# Callback to apply approach penalties to rewards based on proximity to prey
 class ApproachPenaltyCallback(Callback):
     def __init__(self, coefficient: float, group: str = "predators"):
         super().__init__()
@@ -62,6 +57,7 @@ class ApproachPenaltyCallback(Callback):
         batch.set(("next", self.group, "reward"), reward + shaping)
 
 
+# Callback to track and report episode-level statistics during training
 class EpisodeStatsCallback(Callback):
     def __init__(self, label: str, interval: int = 100, group: str = "predators"):
         super().__init__()

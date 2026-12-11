@@ -11,17 +11,6 @@ DEFAULT_EPISODE_STEPS = 1000
 SHOW_VISION_RANGES = True
 
 
-def penalty_scale_at_frame(frame: int, pretrain_frames: int, ramp_frames: int) -> float:
-    """Return the sustainability-penalty multiplier for a training frame."""
-    if pretrain_frames == 0 and ramp_frames == 0:
-        return 1.0
-    if frame <= pretrain_frames:
-        return 0.0
-    if ramp_frames == 0:
-        return 1.0
-    return min(1.0, (frame - pretrain_frames) / ramp_frames)
-
-
 class Scenario(BaseScenario):
     # Setup the world and its agents/landmarks. Called once at env creation.
     def make_world(self, batch_dim: int, device: torch.device, **kwargs):
@@ -57,6 +46,7 @@ class Scenario(BaseScenario):
         self.penalty_pretrain_frames = kwargs.pop("penalty_pretrain_frames", 0)
         self.penalty_ramp_frames = kwargs.pop("penalty_ramp_frames", 0)
 
+        # Validate configuration parameters
         if self.max_prey <= 0 or not 0 <= self.init_prey <= self.max_prey:
             raise ValueError("init_prey must be between 0 and max_prey, and max_prey must be positive")
         if self.spawn_interval < 0:
@@ -155,14 +145,13 @@ class Scenario(BaseScenario):
 
     # pre-step logic
     def pre_step(self):
-        """Move prey and periodically repopulate empty slots before physics."""
         self.t += 1
         self._move_prey()
         self._repopulate_prey()
         self._sync_landmarks()
 
+    # Repopulate prey if necessary based on spawn interval and current alive count
     def _repopulate_prey(self):
-        """Spawn one prey near a random living parent when an interval elapses."""
         if self.spawn_interval == 0:
             return
 
@@ -190,8 +179,8 @@ class Scenario(BaseScenario):
         self.prey_vel[env_indices, dead_slots] = 0.0
         self.alive[env_indices, dead_slots] = True
 
+    # Post-step logic to update catches, rewards, and extinction status
     def post_step(self):
-        """Detect captures, remove prey, compute the shared team reward."""
         pred_pos = torch.stack([a.state.pos for a in self.world.agents], dim=1)  # [B, n, 2]
         for agent in self.world.agents:
             if not torch.isfinite(agent.state.pos).all():
@@ -234,7 +223,6 @@ class Scenario(BaseScenario):
 
     # Prey logic
     def _move_prey(self):
-        """Flee from the nearest predator (if seen), else wander. Prey are faster."""
         pred_pos = torch.stack([a.state.pos for a in self.world.agents], dim=1)  # [B, n, 2]
         d = torch.cdist(self.prey_pos, pred_pos)                                 # [B, P, n]
         nearest_d, nearest_i = d.min(dim=-1)                                     # [B, P]
@@ -270,7 +258,6 @@ class Scenario(BaseScenario):
         self.prey_pos = torch.where(self.alive.unsqueeze(-1), new_pos, self.prey_pos)
 
     def _sync_landmarks(self):
-        """Copy prey tensors to landmarks (dead prey are parked off-screen)."""
         off = torch.full_like(self.prey_pos, 10.0)
         pos = torch.where(self.alive.unsqueeze(-1), self.prey_pos, off)
         for j, lm in enumerate(self.prey_landmarks):
@@ -278,8 +265,6 @@ class Scenario(BaseScenario):
 
     # RL interface
     def observation(self, agent: Agent):
-        """Own pos/vel, teammates' pos/vel (relative), visible prey (relative pos/vel
-        per slot, zeroed if out of vision), and normalized global prey count."""
         own = [agent.state.pos, agent.state.vel]
 
         mates = []
@@ -385,6 +370,17 @@ class Scenario(BaseScenario):
             )
 
         return geoms
+
+# Function to calculate the penalty scale based on the current frame, pretraining frames, and ramp frames
+def penalty_scale_at_frame(frame: int, pretrain_frames: int, ramp_frames: int) -> float:
+    if pretrain_frames == 0 and ramp_frames == 0:
+        return 1.0
+    if frame <= pretrain_frames:
+        return 0.0
+    if ramp_frames == 0:
+        return 1.0
+    return min(1.0, (frame - pretrain_frames) / ramp_frames)
+    
 # visual demo
 if __name__ == "__main__":
     device = "cpu"

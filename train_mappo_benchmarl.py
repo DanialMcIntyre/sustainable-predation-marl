@@ -1,15 +1,3 @@
-"""
-Train the custom predator-prey VMAS scenario with BenchMARL MAPPO.
-
-Place this file beside main.py (the file defining Scenario).
-Install dependencies with:
-    pip install benchmarl torchrl vmas matplotlib
-
-This uses BenchMARL for collection, MAPPO, GAE, PPO optimization, and
-checkpointing. The custom VMAS Scenario remains the source of environment
-dynamics and rewards.
-"""
-
 import argparse
 import json
 import pickle

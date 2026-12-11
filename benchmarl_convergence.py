@@ -1,5 +1,3 @@
-"""Episode-window convergence control shared by BenchMARL PPO trainers."""
-
 from collections import deque
 
 from benchmarl.experiment import Callback
@@ -8,7 +6,7 @@ from benchmarl.experiment import Callback
 class TrainingConverged(KeyboardInterrupt):
     """Stop BenchMARL cleanly after checkpointing a converged experiment."""
 
-
+# Callback to monitor episode-level convergence criteria during training
 class EpisodeConvergenceCallback(Callback):
     def __init__(
         self,

@@ -1,9 +1,3 @@
-"""Train MAPPO with differentiable inter-agent communication (DIAL-style messages).
-
-Install dependencies with:
-    pip install benchmarl torchrl vmas numpy matplotlib
-"""
-
 import argparse
 import json
 import pickle
@@ -75,8 +69,6 @@ def _apply_message_gating(
 
 # DIAL policy model class definition
 class DIALPolicyModel(Model):
-    """Local actor with differentiable messages pooled from other agents."""
-
     def __init__(
         self,
         hidden_size: int,
@@ -222,8 +214,6 @@ class DIALModelConfig(ModelConfig):
 
 # Custom task class for the predator-prey environment with DIAL communication
 class PredatorPreyTask(TaskClass):
-    """BenchMARL task adapter for the custom predator-prey VMAS scenario."""
-
     def __init__(self, config):
         super().__init__(name="predator_prey_dial", config=config)
 
