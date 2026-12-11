@@ -7,7 +7,7 @@ import pickle
 import sys
 import tempfile
 import time
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath, WindowsPath
 from unittest.mock import patch
 
 import torch
@@ -20,7 +20,7 @@ from main import SHOW_VISION_RANGES
 def load_experiment_checkpoint(checkpoint_path, experiment_patch):
     from benchmarl.experiment import Experiment
 
-    with patch("pathlib.WindowsPath", PureWindowsPath):
+    with patch("pathlib.WindowsPath", WindowsPath):
         return Experiment.reload_from_file(
             str(checkpoint_path), experiment_patch=experiment_patch
         )
