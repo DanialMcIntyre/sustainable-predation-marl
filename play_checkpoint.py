@@ -30,7 +30,7 @@ def load_experiment_checkpoint(checkpoint_path, experiment_patch):
         staged_checkpoint.symlink_to(checkpoint_path)
         checkpoint_path = staged_checkpoint
 
-    with patch("pathlib.WindowsPath", PureWindowsPath):
+    with patch("pathlib.PosixPath", PurePosixPath):
         return Experiment.reload_from_file(
             str(checkpoint_path), experiment_patch=experiment_patch
         )
