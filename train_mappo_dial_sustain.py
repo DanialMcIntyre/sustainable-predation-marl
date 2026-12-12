@@ -434,7 +434,7 @@ for _checkpoint_class in (
     _checkpoint_class.__module__ = "train_mappo_dial"
 sys.modules.setdefault("train_mappo_dial", sys.modules[__name__])
 
-# Define training parameters
+# GitHub Copilot was used to help implement the configurable training, environment, reward, convergence, and checkpoint parameters.
 def parse_args(greedy=False):
     parser = argparse.ArgumentParser(description=("Train greedy catch-only MAPPO-DIAL." if greedy else __doc__))
     parser.add_argument("--num-envs", type=int, default=32)

@@ -251,7 +251,7 @@ class PredatorPreyTask(TaskClass):
         # BenchMARL's task class uses the VMAS environment family.
         return "vmas"
 
-# Define training parameters
+# GitHub Copilot was used to help implement the configurable training, environment, reward, convergence, and checkpoint parameters.
 def parse_args(sustainable=False):
     p = argparse.ArgumentParser(description="Train sustainable MAPPO without DIAL." if sustainable else __doc__)
     p.add_argument("--num-envs", type=int, default=32)

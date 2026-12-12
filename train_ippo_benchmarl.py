@@ -162,7 +162,7 @@ class PredatorPreyTask(TaskClass):
     def env_name():
         return "vmas"
 
-# Define training parameters
+# GitHub Copilot was used to help implement the configurable training, environment, reward, convergence, and checkpoint parameters. 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--num-envs", type=int, default=32)
