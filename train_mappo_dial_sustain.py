@@ -1,3 +1,4 @@
+# Use of AI: GitHub Copilot was used as a tool when implementing and debugging the custom MAPPO-DIAL communication model.
 import argparse
 import json
 import pickle

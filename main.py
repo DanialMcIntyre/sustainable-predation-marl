@@ -1,3 +1,4 @@
+# Use of AI: GitHub Copilot was used as a tool when implementing and debugging this custom VMAS predator-prey environment.
 import math
 import time
 import torch
